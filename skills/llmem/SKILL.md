@@ -78,15 +78,19 @@ llmem brief --max-lines 15
 # Session-end cycle: update volatile, manage pins, prune, regenerate briefing
 llmem amend --volatile "current state text"
 llmem amend --pin <id> --unpin <id>
+llmem amend --pin <id> --pin-target <skill>  # target every --pin id in this invocation
 llmem amend --prune-only  # just prune expired, skip briefing
 
 # Pin/unpin stable memories (TTL exempt)
 llmem pin <id>
+llmem pin <id> --target <skill>     # record promotion destination at pin time
 llmem unpin <id>
 
 # Promote curated pins into skill files (after pin survives 3+ curate runs)
 llmem promote                       # auto-resolve: explicit target, topic match, or llmem-preferences skill
 llmem promote --target <skill>      # force a specific skill directory name
+
+When pinning a user-rule–flavored stable memory, set the target explicitly with `--target` (or `amend --pin-target`): the matching installed skill name, or `llmem-preferences` when the rule is a general preference — e.g. a cost rule is pinned with `--target llmem-preferences`. Targeted pins promote to that skill even when topic matching would pick a different one.
 
 # Search memories (for exploratory queries only — briefing covers routine context)
 llmem search "query"
