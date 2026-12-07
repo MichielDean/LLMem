@@ -81,3 +81,103 @@ func TestPromotionCandidatesRounds(t *testing.T) {
 		t.Fatalf("promoted pin should not re-candidate, got %v", cands)
 	}
 }
+
+func TestCurate_BumpThenSelectOrderPreserved(t *testing.T) {
+	ms := newTestStoreCmd(t)
+	ctx := context.Background()
+
+	ids := []string{}
+	for _, c := range []string{"rule alpha one", "rule beta two"} {
+		id, err := ms.Add(ctx, store.AddParams{Type: "stable", Content: c})
+		if err != nil {
+			t.Fatalf("Add: %v", err)
+		}
+		if _, err := ms.Pin(ctx, id); err != nil {
+			t.Fatalf("Pin: %v", err)
+		}
+		if err := ms.UpdateMetadata(ctx, id, map[string]any{"curate_runs": float64(2)}); err != nil {
+			t.Fatalf("seed curate_runs: %v", err)
+		}
+		ids = append(ids, id)
+	}
+
+	// Bump-then-select: bumping the first pin past the threshold must not skew
+	// the second pin's check — one curate run selects BOTH pins.
+	cands, err := promotionCandidates(ctx, ms, 3)
+	if err != nil {
+		t.Fatalf("promotionCandidates: %v", err)
+	}
+	if len(cands) != 2 {
+		t.Fatalf("expected both pins selected, got %v", cands)
+	}
+	for _, id := range ids {
+		m, err := ms.Get(ctx, id, false)
+		if err != nil {
+			t.Fatalf("Get %s: %v", id, err)
+		}
+		if v, ok := m.Metadata["curate_runs"].(float64); !ok || int(v) != 3 {
+			t.Errorf("pin %s persisted curate_runs = %v, want 3", id, m.Metadata["curate_runs"])
+		}
+	}
+
+	// promotablePins alone never increments: calling it twice yields identical
+	// selection with unchanged metadata.
+	pins, err := ms.ListPinned(ctx)
+	if err != nil {
+		t.Fatalf("ListPinned: %v", err)
+	}
+	first := selectPromotable(pins, 3)
+	second := selectPromotable(pins, 3)
+	if len(first) != 2 || len(second) != 2 {
+		t.Fatalf("selection changed between calls: %d then %d", len(first), len(second))
+	}
+	for _, id := range ids {
+		m, _ := ms.Get(ctx, id, false)
+		if v, ok := m.Metadata["curate_runs"].(float64); !ok || int(v) != 3 {
+			t.Errorf("promotablePins must not increment: pin %s now runs=%v", id, m.Metadata["curate_runs"])
+		}
+	}
+
+	// Forced UpdateMetadata failure (bogus store): the pin is still selected on
+	// the bumped in-memory count, and the failure is logged (warn-and-continue).
+	mem, err := ms.Get(ctx, ids[0], false)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	fb := &failingBumper{}
+	bumpPinRounds(ctx, fb, mem)
+	if fb.calls != 1 {
+		t.Fatalf("bump should attempt a metadata write, calls=%d", fb.calls)
+	}
+	_, promoted, runs := pinPromotionMeta(mem)
+	if promoted || runs != 4 {
+		t.Errorf("in-memory bump should persist across write failure: promoted=%v runs=%d", promoted, runs)
+	}
+	if sel := selectPromotable([]*store.Memory{mem}, 3); len(sel) != 1 {
+		t.Errorf("bumped pin must still be selected despite write failure")
+	}
+	// Store metadata is unchanged because the write failed.
+	still, _ := ms.Get(ctx, ids[0], false)
+	if v, ok := still.Metadata["curate_runs"].(float64); !ok || int(v) != 3 {
+		t.Errorf("store write should have failed, curate_runs=%v", still.Metadata["curate_runs"])
+	}
+
+	// Promoted pins are never re-bumped by curate.
+	idP, err := ms.Add(ctx, store.AddParams{Type: "stable", Content: "done already"})
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if _, err := ms.Pin(ctx, idP); err != nil {
+		t.Fatalf("Pin: %v", err)
+	}
+	if err := ms.UpdateMetadata(ctx, idP, map[string]any{"promoted": true, "curate_runs": float64(5)}); err != nil {
+		t.Fatalf("seed promoted: %v", err)
+	}
+	if _, err := promotionCandidates(ctx, ms, 3); err != nil {
+		t.Fatalf("promotionCandidates: %v", err)
+	}
+	mP, _ := ms.Get(ctx, idP, false)
+	if v, ok := mP.Metadata["curate_runs"].(float64); !ok || int(v) != 5 {
+		t.Errorf("promoted pin must not be bumped: curate_runs=%v", mP.Metadata["curate_runs"])
+	}
+}
