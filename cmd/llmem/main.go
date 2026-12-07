@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -986,14 +987,26 @@ func curateCmd() *cobra.Command {
 						return counts, "", fmt.Errorf("llmem: curate: dedup: %w", err)
 					}
 
-					// 2. Report potential conflict pairs among pins (resolved semantically
+					// 2. Promoted-dup guard: reject near-duplicates of promoted pins
+					//    BEFORE candidates, so rejected pins neither bump curate_runs
+					//    nor enter the queue. Rejections surface in stdout and the
+					//    PROMOTION QUEUE so wording nuance can be merged while the
+					//    tombstoned duplicate is still searchable.
+					pins, pErr := ms.ListPinned(ctx)
+					if pErr != nil {
+						return counts, "", fmt.Errorf("llmem: curate: promoted-dup: %w", pErr)
+					}
+					dups := promotedDuplicatePins(pins, curateDedupThreshold)
+					rejected := rejectPromotedDuplicates(ctx, ms, dups)
+
+					// 3. Report potential conflict pairs among pins (resolved semantically
 					//    by the session agent from the briefing — no keyword auto-tombstoning).
 					conflicts, pairs, err := flagPinConflicts(ctx, ms)
 					if err != nil {
 						return counts, "", fmt.Errorf("llmem: curate: conflicts: %w", err)
 					}
 
-					// 3. Promotion candidates: non-conflicted pins that are not already promoted,
+					// 4. Promotion candidates: non-conflicted pins that are not already promoted,
 					//    tracked via a per-pin round counter in metadata.
 					candidates, err := promotionCandidates(ctx, ms, autoPinRounds)
 					if err != nil {
@@ -1001,7 +1014,7 @@ func curateCmd() *cobra.Command {
 					}
 					counts.CandidatesChecked = len(candidates)
 
-					// 4. Write a volatile work-queue memory so the next briefing surfaces
+					// 5. Write a volatile work-queue memory so the next briefing surfaces
 					//    promotions AND conflict resolutions to the session agent automatically.
 					queueParts := []string{}
 					if len(candidates) > 0 {
@@ -1024,13 +1037,31 @@ func curateCmd() *cobra.Command {
 						}
 					}
 
-					fmt.Printf("curate: pruned=%d deduped=%d conflicts=%d candidates=%d\n", pruned, deduped, conflicts, len(candidates))
+					if len(dups) > 0 {
+						queueParts = append(queueParts, promotedDupQueueLine(dups))
+					}
+					if len(queueParts) > 0 {
+						summary := "PROMOTION QUEUE — " + strings.Join(queueParts, " | ")
+						if _, addErr := ms.Add(ctx, store.AddParams{
+							Type:       "volatile",
+							Content:    summary,
+							Source:     "curator",
+							Confidence: 0.9,
+						}); addErr != nil {
+							slog.Warn("llmem: curate: failed to write queue memory", "error", addErr)
+						}
+					}
+
+					fmt.Printf("curate: pruned=%d deduped=%d conflicts=%d rejected=%d candidates=%d\n", pruned, deduped, conflicts, rejected, len(candidates))
+					for _, line := range promotedDupStdoutLines(dups) {
+						fmt.Printf("%s\n", line)
+					}
 					for _, id := range candidates {
 						fmt.Printf("  candidate: %s\n", id)
 					}
 
 					outcome := store.MaintenanceOutcomeSuccess
-					if pruned+deduped+conflicts+len(candidates) == 0 {
+					if pruned+deduped+conflicts+rejected+len(candidates) == 0 {
 						outcome = store.MaintenanceOutcomeSkippedEmpty
 					}
 					return counts, outcome, nil
@@ -1042,8 +1073,16 @@ func curateCmd() *cobra.Command {
 	return cmd
 }
 
-// dedupPinned merges near-duplicate pinned memories: token-overlap Jaccard >= 0.85
-// unpins the newer duplicate (tombstone semantics — searchable, ages out of briefing).
+// curateDedupThreshold is the tokenOverlap Jaccard score above which two pins
+// are near-duplicates. Mirrors the store-layer migrate threshold
+// (internal/store/migrate.go:154 similarityThreshold) at the command layer;
+// the store const is not exported, so the coupling is documented, not imported.
+const curateDedupThreshold = 0.85
+
+// dedupPinned merges near-duplicate pinned memories: token-overlap Jaccard
+// >= curateDedupThreshold unpins the newer duplicate (tombstone semantics —
+// searchable, ages out of briefing). When exactly one pin of a pair is
+// promoted, the survivor is always the promoted pin regardless of age.
 func dedupPinned(ctx context.Context, ms *store.MemoryStore) (int, error) {
 	pins, err := ms.ListPinned(ctx)
 	if err != nil {
@@ -1059,13 +1098,24 @@ func dedupPinned(ctx context.Context, ms *store.MemoryStore) (int, error) {
 			if mergd[pins[j].ID] {
 				continue
 			}
-			if tokenOverlap(pins[i].Content, pins[j].Content) >= 0.85 {
-				if _, err := ms.Unpin(ctx, pins[j].ID); err != nil {
-					slog.Warn("llmem: curate: dedup: unpin duplicate failed", "id", pins[j].ID, "error", err)
+			if tokenOverlap(pins[i].Content, pins[j].Content) >= curateDedupThreshold {
+				_, promotedI, _ := pinPromotionMeta(pins[i])
+				_, promotedJ, _ := pinPromotionMeta(pins[j])
+				// Promoted wins: the non-promoted side is unpinned when
+				// exactly one side is promoted; otherwise the newer (j).
+				victim := pins[j]
+				if !promotedI && promotedJ {
+					victim = pins[i]
+				}
+				if _, err := ms.Unpin(ctx, victim.ID); err != nil {
+					slog.Warn("llmem: curate: dedup: unpin duplicate failed", "id", victim.ID, "error", err)
 					continue
 				}
-				mergd[pins[j].ID] = true
+				mergd[victim.ID] = true
 				merged++
+				if victim == pins[i] {
+					break
+				}
 			}
 		}
 	}
@@ -1084,13 +1134,95 @@ func flagPinConflicts(ctx context.Context, ms *store.MemoryStore) (conflicts int
 	for i := 0; i < len(pins); i++ {
 		for j := i + 1; j < len(pins); j++ {
 			ov := tokenOverlap(pins[i].Content, pins[j].Content)
-			if ov >= 0.45 && ov < 0.85 {
+			if ov >= 0.45 && ov < curateDedupThreshold {
 				pairs = append(pairs, pins[i].ID+" vs "+pins[j].ID)
 				conflicts++
 			}
 		}
 	}
 	return conflicts, pairs, nil
+}
+
+// promotedDuplicatePins returns the pinned memories that are NOT promoted and
+// whose tokenOverlap with some promoted pin is >= threshold. Pure: it reads
+// pins only and never mutates pins or their Metadata. The returned map pairs
+// each rejected pin id with the promoted pin id it duplicates — when multiple
+// promoted pins qualify, the first promoted pin in slice order wins
+// (deterministic). Returns an empty (non-nil) map when no promoted pins
+// exist or nothing qualifies; keys are never a promoted pin's own id.
+// Precondition: threshold in [0, 1].
+func promotedDuplicatePins(pins []*store.Memory, threshold float64) map[string]string {
+	rejects := map[string]string{}
+	var promoted []*store.Memory
+	for _, m := range pins {
+		if _, isPromoted, _ := pinPromotionMeta(m); isPromoted {
+			promoted = append(promoted, m)
+		}
+	}
+	for _, m := range pins {
+		if _, isPromoted, _ := pinPromotionMeta(m); isPromoted {
+			continue
+		}
+		for _, p := range promoted {
+			if tokenOverlap(m.Content, p.Content) >= threshold {
+				rejects[m.ID] = p.ID
+				break
+			}
+		}
+	}
+	return rejects
+}
+
+// rejectPromotedDuplicates unpins every key of rejects (dup id -> promoted id),
+// per-pin warn-and-continue on failure: a failed unpin leaves the pin in the
+// next run's guard (fail-open, matching dedupPinned's per-pin behavior).
+// Values are never unpinned. Returns the count of pins whose Unpin completed
+// without error. Precondition: rejects maps only non-promoted pin ids to
+// promoted pin ids — satisfied by promotedDuplicatePins.
+func rejectPromotedDuplicates(ctx context.Context, ms *store.MemoryStore, rejects map[string]string) int {
+	unpinned := 0
+	for id := range rejects {
+		if _, err := ms.Unpin(ctx, id); err != nil {
+			slog.Warn("llmem: curate: promoted-dup: unpin failed", "id", id, "error", err)
+			continue
+		}
+		unpinned++
+	}
+	return unpinned
+}
+
+// promotedDupQueueLine formats the PROMOTION QUEUE part for rejected
+// duplicates: the single owner of the MERGE DUP message shape — queue
+// assembly in curateCmd appends it verbatim, never re-formats it.
+func promotedDupQueueLine(dups map[string]string) string {
+	ids := promotedDupIDs(dups)
+	parts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		parts = append(parts, fmt.Sprintf("%s duplicate of promoted %s — tombstoned; merge any wording nuance into the promoted rule's skill-file section before it ages out", id, dups[id]))
+	}
+	return fmt.Sprintf("MERGE DUP (%d): %s", len(ids), strings.Join(parts, "; "))
+}
+
+// promotedDupStdoutLines formats one stdout rejection line per duplicate,
+// in deterministic id order.
+func promotedDupStdoutLines(dups map[string]string) []string {
+	ids := promotedDupIDs(dups)
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, fmt.Sprintf("  rejected: %s duplicate-of %s", id, dups[id]))
+	}
+	return out
+}
+
+// promotedDupIDs returns the duplicate (key) ids of dups sorted for
+// deterministic reporting.
+func promotedDupIDs(dups map[string]string) []string {
+	ids := make([]string, 0, len(dups))
+	for id := range dups {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 // promotionCandidates returns pins eligible for auto-promotion into instruction files:
