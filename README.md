@@ -148,7 +148,7 @@ LLMem ships two skills focused on memory management. They load on-demand via the
 | **llmem** | Manage LLMem memories — add, search, amend, and curate. |
 | **llmem-setup** | Install and configure LLMem — plugin deployment, provider setup, skill registration. |
 
-After a pin survives several curator runs, `llmem promote` writes its rule text into the matching installed skill (or into a generated `llmem-preferences` skill), so standing rules live in your agent's skills instead of the briefing. Both `curate` and `promote` record one row per run in the `maintenance_runs` table (outcome, counts, promoted targets) for dashboard consumption; use `llmem promote --dry-run` to preview targets without writing anything. See [CLI Reference](docs/CLI.md#llmem-promote).
+After a pin survives several curator runs, the system promotes it automatically during the nightly curation sweep (the curation job also runs `llmem promote`), writing its rule text into the matching installed skill (or into a generated `llmem-preferences` skill), so standing rules live in your agent's skills instead of the briefing. Sessions verify the promoted wording and may set a better target with `promote_target` metadata. Both `curate` and `promote` record one row per run in the `maintenance_runs` table (outcome, counts, promoted targets) for dashboard consumption; use `llmem promote --dry-run` to preview targets without writing anything. See [CLI Reference](docs/CLI.md#llmem-promote).
 
 ## Templates
 

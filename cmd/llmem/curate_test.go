@@ -10,6 +10,131 @@ import (
 	"github.com/MichielDean/LLMem/internal/store"
 )
 
+// latestCuratorQueue returns the most recent volatile "curator" queue memory
+// written by an in-process llmem curate run, or (nil, nil) when none exists.
+func latestCuratorQueue(t *testing.T, ms *store.MemoryStore) (*store.Memory, error) {
+	t.Helper()
+	mems, err := ms.ListAll(context.Background(), store.ListParams{Type: "volatile"})
+	if err != nil {
+		t.Fatalf("ListAll volatile: %v", err)
+	}
+	var found *store.Memory
+	for _, m := range mems {
+		if m.Source == "curator" && strings.HasPrefix(m.Content, "PROMOTION QUEUE — ") {
+			found = m
+		}
+	}
+	if found == nil {
+		return nil, nil
+	}
+	return found, nil
+}
+
+func TestCurate_QueueTextSystemPromotes(t *testing.T) {
+	ms := newTestStoreCmd(t)
+	ctx := context.Background()
+
+	id, err := ms.Add(ctx, store.AddParams{Type: "stable", Content: "promotable preference"})
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if _, err := ms.Pin(ctx, id); err != nil {
+		t.Fatalf("Pin: %v", err)
+	}
+
+	// Threshold is 3 (the curate default): two runs below, the third selects.
+	for i := 0; i < 2; i++ {
+		runCurate(t)
+	}
+	qm, err := latestCuratorQueue(t, ms)
+	if err != nil {
+		t.Fatalf("latestCuratorQueue: %v", err)
+	}
+	if qm != nil {
+		t.Fatalf("runs 1-2 are below the threshold: expected no queue memory yet, got %q", qm.Content)
+	}
+	runCurate(t)
+
+	qm, err = latestCuratorQueue(t, ms)
+	if err != nil {
+		t.Fatalf("latestCuratorQueue: %v", err)
+	}
+	if qm == nil {
+		t.Fatalf("run 3 crossed the threshold: expected a queue memory")
+	}
+	q := qm
+	text := q.Content
+	lower := strings.ToLower(text)
+	// System-side wording, not the old agent-writes-files imperatives.
+	if strings.Contains(lower, "auto-promote") || strings.Contains(lower, "tombstone") {
+		t.Errorf("queue text still uses old agent-driven wording: %q", text)
+	}
+	if !strings.Contains(lower, "nightly") || !strings.Contains(lower, "promot") {
+		t.Errorf("queue text must name system-side nightly promotion: %q", text)
+	}
+	// Candidate IDs still listed with ", ".
+	if !strings.Contains(text, strings.Join([]string{id}, ", ")) {
+		t.Errorf("queue text must list candidate ids joined with \", \": %q", text)
+	}
+	// Agent's three duties: conflicts, wording checks, target assignment.
+	for _, kw := range []string{"conflict", "wording", "target"} {
+		if !strings.Contains(lower, kw) {
+			t.Errorf("queue text missing agent duty keyword %q: %q", kw, text)
+		}
+	}
+	if !strings.Contains(text, fmt.Sprintf(`--metadata {"promote_target":"<skill>"}`)) {
+		t.Errorf("queue text must name the exact promote_target metadata command: %q", text)
+	}
+}
+
+func TestCurate_QueueConflictAssignment(t *testing.T) {
+	ms := newTestStoreCmd(t)
+	ctx := context.Background()
+
+	ids := []string{}
+	for _, c := range []string{"deploy dashboard at midnight every tuesday", "deploy dashboard at midnight every friday"} {
+		id, err := ms.Add(ctx, store.AddParams{Type: "stable", Content: c})
+		if err != nil {
+			t.Fatalf("Add: %v", err)
+		}
+		if _, err := ms.Pin(ctx, id); err != nil {
+			t.Fatalf("Pin: %v", err)
+		}
+		ids = append(ids, id)
+	}
+
+	conflicts, pairs, err := flagPinConflicts(ctx, ms)
+	if err != nil {
+		t.Fatalf("flagPinConflicts: %v", err)
+	}
+	if conflicts != 1 || len(pairs) != 1 {
+		t.Fatalf("expected 1 flagged pair, got %d conflicts %v", conflicts, pairs)
+	}
+
+	runCurate(t)
+	qm, err := latestCuratorQueue(t, ms)
+	if err != nil {
+		t.Fatalf("latestCuratorQueue: %v", err)
+	}
+	if qm == nil {
+		t.Fatalf("expected a queue memory with the RESOLVE CONFLICTS line")
+	}
+	q := qm
+	text := q.Content
+	if !strings.Contains(text, "RESOLVE CONFLICTS (1)") {
+		t.Errorf("queue text must carry the RESOLVE CONFLICTS line: %q", text)
+	}
+	wantPair := ids[0] + " vs " + ids[1]
+	if !strings.Contains(text, wantPair) {
+		t.Errorf("queue text must include pair %q: %q", wantPair, text)
+	}
+	for _, guidance := range []string{"supersede the stale one", "keep both if consistent"} {
+		if !strings.Contains(text, guidance) {
+			t.Errorf("queue text missing conflict guidance %q: %q", guidance, text)
+		}
+	}
+}
+
 func newTestStoreCmd(t *testing.T) *store.MemoryStore {
 	t.Helper()
 	dir := t.TempDir()
