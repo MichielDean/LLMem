@@ -26,6 +26,7 @@ Commands:
   metrics             Report embedding quality metrics
   migrate-types       One-time migration from 7 legacy types to 3 new tier types
   pin                 Pin a stable memory (exempt from TTL pruning)
+  promote             Write promotion-eligible pinned rules into matching skill files
   search              Search memories
   unpin               Unpin a stable memory (re-enables TTL pruning)
   update              Update a memory
@@ -168,4 +169,33 @@ llmem curate [--prune] [--auto-pin-rounds N]
 
 - `--prune`: Prune expired memories as part of curation (default: true).
 - `--auto-pin-rounds`: Number of curate runs a pin must survive before becoming a promotion candidate (default: 3).
+
+Curate marks promotion candidates by bumping the pin's `curate_runs` metadata and warns (without interrupting curation) if marking fails. It does not write anywhere else; the agent runs `llmem promote` to land the rules. See [GLOSSARY.md](../GLOSSARY.md) for pin, promotion, and preferences-skill terminology.
+
+### `llmem promote`
+
+Writes promotion-eligible pinned rules into agent-facing skill files. A pin is eligible when it is pinned, its `curate_runs` metadata is at least 3 (matching curate's threshold), and it is not already marked `promoted`.
+
+```bash
+llmem promote [--target SKILL] [--skills-dir PATH] [--db PATH] [--json]
+```
+
+- `--target SKILL`: Write all eligible pins into this skill directory name (for example `--target my-repo-guidelines`). Values containing path separators or `..` are rejected.
+- `--skills-dir PATH`: Override the skills root directory (default: `~/.agents/skills`).
+
+Per pin, the target skill is resolved in this order:
+
+1. `--target`, when given — resolves to `<skills-dir>/<SKILL>/SKILL.md`.
+2. The pin's metadata `promote_target` string, same expansion.
+3. Topic-similarity match against every installed skill's `SKILL.md` body — the best-scoring skill wins when its score is at least the similarity threshold (0.30).
+4. Fallback: the generated `llmem-preferences` skill at `<skills-dir>/llmem-preferences/SKILL.md`, created on demand. This skill is owned and regenerated solely by llmem and is never touched by installers; each rule is written under a section keyed by its source skill.
+
+Behavior:
+
+- Rules are written verbatim into the resolved skill, under a clearly marked auto-generated section (`<!-- llmem auto-generated section: <source> -->`). llmem does not rephrase pin text; write pins you intend to stand as instructions.
+- On success the pin's metadata is marked `{"promoted": true}`. The pin stays live in briefings.
+- Idempotent: re-running promote skips pins that are already marked, and the write step itself is a no-op when the rule is already present (marking is re-attempted if a previous run failed to mark).
+- An eligible pin whose explicitly named target (step 1 or 2) is invalid or fails the write-path safety checks is left unmarked and reported as `unresolved: <pin-id>`; this is per-pin, and the run continues with the remaining pins (the process exits 0).
+- Output: `promoted: <pin-id> -> <skill-name>` per written rule; `promote: nothing to promote` when no pin qualifies.
+
 

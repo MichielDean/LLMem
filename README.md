@@ -148,6 +148,8 @@ LLMem ships two skills focused on memory management. They load on-demand via the
 | **llmem** | Manage LLMem memories — add, search, amend, and curate. |
 | **llmem-setup** | Install and configure LLMem — plugin deployment, provider setup, skill registration. |
 
+After a pin survives several curator runs, `llmem promote` writes its rule text into the matching installed skill (or into a generated `llmem-preferences` skill), so standing rules live in your agent's skills instead of the briefing. See [CLI Reference](docs/CLI.md#llmem-promote).
+
 ## Templates
 
 The `templates/` directory contains generic, personality-agnostic template files that you can copy and customize for your own agent setup:
