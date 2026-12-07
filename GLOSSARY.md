@@ -20,6 +20,10 @@ _Avoid_: audit log, run history
 A pin that has survived at least the configured number of curator runs (`curate_runs` metadata >= threshold) and is not already promoted.
 _Avoid_: nominee, pending promotion
 
+**Promoted duplicate**:
+A pinned memory that is not yet promoted but nearly duplicates an already-promoted pin's rule, whether that promoted pin is still pinned or tombstoned after promotion; curate rejects it at detection time rather than letting it reach the promotion queue.
+_Avoid_: double pin, shadow rule
+
 **Promotion target**:
 The skill directory name recorded on a pin (`promote_target` metadata) that promotion resolves first, before topic similarity or the preferences-skill fallback.
 _Avoid_: destination, forced skill

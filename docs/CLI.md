@@ -164,7 +164,7 @@ Report the count of embeddings stored in the database. For full embedding qualit
 
 ### `llmem curate`
 
-Nightly maintenance: prunes expired memories, deduplicates near-duplicate pins, flags conflicts, and emits pin promotion candidates.
+Nightly maintenance: prunes expired memories, rejects near-duplicates of promoted rules, merges near-duplicate unpromoted pins, flags conflicts, and emits pin promotion candidates.
 
 ```bash
 llmem curate [--prune] [--auto-pin-rounds N]
@@ -176,6 +176,13 @@ llmem curate [--prune] [--auto-pin-rounds N]
 Curate marks promotion candidates by bumping the pin's `curate_runs` metadata and warns (without interrupting curation) if marking fails. When the run yields candidates or flagged conflicts, curate writes a volatile `PROMOTION QUEUE` memory that surfaces in the next session briefing. The system itself promotes eligible pins during the nightly sweep; the scheduled curation service (`lobsterdog-curate.service`) runs `llmem promote` right after curate, so eligible pins are written into the matching skill and marked `promoted` each sweep. The session agent's role is limited to conflict resolution, wording checks of promoted rules, and assigning a better target via `llmem update <id> --metadata {"promote_target":"<skill>"}` when the auto-resolved skill is wrong. See [GLOSSARY.md](../GLOSSARY.md) for pin, promotion, and preferences-skill terminology.
 
 Every curate invocation records one [maintenance run](GLOSSARY.md) row in the `maintenance_runs` table: timestamp, command (`curate`), outcome (`success`, `skipped-empty`, or `error`), candidate/promoted/failed counts, and error details when the outcome is `error`. See [Maintenance runs](#maintenance-runs).
+
+Promoted-duplicate guard: before any pin becomes a promotion candidate, curate compares every pinned rule against already-promoted rules in the store — including promoted pins that were tombstoned after promotion — and unpins any near-duplicate (token overlap 0.85 or higher). This prevents the same rule from being written into a skill file twice. Each rejection prints a `  rejected: <dup-id> duplicate-of <promoted-id>` line; the volatile PROMOTION QUEUE carries a `MERGE DUP` entry instructing the session agent to merge wording nuances into the promoted rule's skill-file section before the tombstoned copy ages out. Rejections fail open per pin: if unpinning fails, the duplicate stays and the guard picks it up on the next run. See [GLOSSARY.md](../GLOSSARY.md) for the promoted-duplicate definition.
+
+Pinned dedup (below the guard) merges near-duplicate pairs where neither side is promoted: the newer duplicate is unpinned (tombstone semantics — still searchable, ages out of briefings); the guard has already resolved every pair involving a promoted pin.
+
+The summary line reports `rejected=<count>` for promoted-duplicate rejections and `deduped=<count>` for pinned merges.
+
 
 ### `llmem promote`
 

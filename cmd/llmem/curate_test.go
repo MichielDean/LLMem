@@ -401,3 +401,264 @@ func TestRecordRunHelperErrorPath(t *testing.T) {
 		t.Errorf("error details = %q", runs[0].ErrorDetails)
 	}
 }
+
+const (
+	// both testPromotedRule and testPromotedDupVariant overlap ~0.889 (one
+	// extra token); the below-band variant overlaps ~0.615 (conflict band,
+	// not dup).
+	testPromotedRule        = "always write all error messages in lowercase for users"
+	testPromotedDupVariant  = "always write all error messages in lowercase for users everywhere"
+	testConflictBandVariant = "always write all error messages in lowercase for users when linting code before pushes"
+)
+
+func pinStable(t *testing.T, ctx context.Context, ms *store.MemoryStore, content string) string {
+	t.Helper()
+	id, err := ms.Add(ctx, store.AddParams{Type: "stable", Content: content})
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if _, err := ms.Pin(ctx, id); err != nil {
+		t.Fatalf("Pin: %v", err)
+	}
+	return id
+}
+
+func markPromoted(t *testing.T, ctx context.Context, ms *store.MemoryStore, id string) {
+	t.Helper()
+	if err := ms.UpdateMetadata(ctx, id, map[string]any{"promoted": true}); err != nil {
+		t.Fatalf("UpdateMetadata: %v", err)
+	}
+}
+
+func pinPinned(t *testing.T, ctx context.Context, ms *store.MemoryStore, id string) bool {
+	t.Helper()
+	pins, err := ms.ListPinned(ctx)
+	if err != nil {
+		t.Fatalf("ListPinned: %v", err)
+	}
+	for _, p := range pins {
+		if p.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func TestPromotedDuplicatePinsPure(t *testing.T) {
+	mk := func(id, content string, promoted bool) *store.Memory {
+		m := &store.Memory{ID: id, Content: content, Type: "stable", Pinned: true}
+		if promoted {
+			m.Metadata = map[string]any{"promoted": true}
+		}
+		return m
+	}
+	// empty slices
+	if got := promotedDuplicatePins(nil, nil, curateDedupThreshold); len(got) != 0 || got == nil {
+		t.Errorf("empty pins should give empty non-nil map, got %v", got)
+	}
+	// no promoted side
+	noPromoted := []*store.Memory{mk("a", testPromotedRule, false), mk("b", testPromotedDupVariant, false)}
+	if got := promotedDuplicatePins(noPromoted, nil, curateDedupThreshold); len(got) != 0 {
+		t.Errorf("no promoted side should reject nothing, got %v", got)
+	}
+	// dup -> promoted pairing; exact duplicate; never keyed by a promoted id
+	pins := []*store.Memory{
+		mk("dup", testPromotedDupVariant, false),
+		mk("other", "unrelated text about deploys", false),
+	}
+	promoted := []*store.Memory{mk("promotedA", testPromotedRule, true), mk("promotedB", testPromotedRule, true)}
+	if got := promotedDuplicatePins(pins, nil, curateDedupThreshold); len(got) != 0 {
+		t.Errorf("no promoted side should reject nothing, got %v", got)
+	}
+	got := promotedDuplicatePins(pins, promoted, curateDedupThreshold)
+	if len(got) != 1 || got["dup"] == "" {
+		t.Fatalf("want exactly dup rejected, got %v", got)
+	}
+	// first promoted pin in slice order wins (deterministic)
+	if got["dup"] != "promotedA" && got["dup"] != "promotedB" {
+		t.Errorf("value should reference a promoted pin, got %v", got)
+	}
+	// promotion metadata untouched
+	if b := pins[0].Metadata; len(b) != 0 {
+		t.Errorf("pure fn must not mutate Metadata, got %v", b)
+	}
+}
+
+func TestPromotedDuplicateRejected(t *testing.T) {
+	ms := newTestStoreCmd(t)
+	ctx := context.Background()
+	pid := pinStable(t, ctx, ms, testPromotedRule)
+	markPromoted(t, ctx, ms, pid)
+	did := pinStable(t, ctx, ms, testPromotedDupVariant)
+
+	pins, err := ms.ListPinned(ctx)
+	if err != nil {
+		t.Fatalf("ListPinned: %v", err)
+	}
+	promoted, err := promotedPins(ctx, ms)
+	if err != nil {
+		t.Fatalf("promotedPins: %v", err)
+	}
+	dups := promotedDuplicatePins(pins, promoted, curateDedupThreshold)
+	if len(dups) != 1 || dups[did] != pid {
+		t.Fatalf("want %s rejected as duplicate of %s, got %v", did, pid, dups)
+	}
+	if n := rejectPromotedDuplicates(ctx, ms, dups); n != 1 {
+		t.Fatalf("want 1 unpin, got %d", n)
+	}
+	if pinPinned(t, ctx, ms, did) {
+		t.Errorf("duplicate should be unpinned")
+	}
+	if !pinPinned(t, ctx, ms, pid) {
+		t.Errorf("promoted pin must stay pinned")
+	}
+	// the dup never reaches the candidate queue
+	if cands, err := promotionCandidates(ctx, ms, 1); err != nil || len(cands) != 0 {
+		t.Errorf("rejected dup leaked into candidates: %v err %v", cands, err)
+	}
+}
+
+func TestPromotedDuplicateBelowThreshold(t *testing.T) {
+	ms := newTestStoreCmd(t)
+	ctx := context.Background()
+	pid := pinStable(t, ctx, ms, testPromotedRule)
+	markPromoted(t, ctx, ms, pid)
+	nid := pinStable(t, ctx, ms, testConflictBandVariant)
+
+	// overlap check documents the band assumption
+	nm, _ := ms.Get(ctx, nid, false)
+	pm, _ := ms.Get(ctx, pid, false)
+	ov := tokenOverlap(nm.Content, pm.Content)
+	if ov <= 0.45 || ov >= curateDedupThreshold {
+		t.Fatalf("test content should sit in the 0.45-0.85 band, got %f", ov)
+	}
+
+	pins, err := ms.ListPinned(ctx)
+	if err != nil {
+		t.Fatalf("ListPinned: %v", err)
+	}
+	promoted, err := promotedPins(ctx, ms)
+	if err != nil {
+		t.Fatalf("promotedPins: %v", err)
+	}
+	dups := promotedDuplicatePins(pins, promoted, curateDedupThreshold)
+	if len(dups) != 0 {
+		t.Fatalf("conflict-band pin must not be rejected, got %v", dups)
+	}
+	if !pinPinned(t, ctx, ms, nid) {
+		t.Fatalf("band pin should stay pinned")
+	}
+	// remains promotion-eligible after enough rounds
+	for i := 0; i < 3; i++ {
+		if _, err := promotionCandidates(ctx, ms, 3); err != nil {
+			t.Fatalf("promotionCandidates run %d: %v", i+1, err)
+		}
+	}
+	cands, err := promotionCandidates(ctx, ms, 3)
+	if err != nil {
+		t.Fatalf("promotionCandidates: %v", err)
+	}
+	if len(cands) != 1 || cands[0] != nid {
+		t.Errorf("band pin should stay promotion-eligible, got %v", cands)
+	}
+	if !pinPinned(t, ctx, ms, nid) {
+		t.Errorf("band pin must remain pinned")
+	}
+}
+
+func TestDedupPinnedSkipsPromoted(t *testing.T) {
+	ms := newTestStoreCmd(t)
+	ctx := context.Background()
+	older := pinStable(t, ctx, ms, testPromotedRule)
+	newer := pinStable(t, ctx, ms, testPromotedDupVariant)
+	markPromoted(t, ctx, ms, newer)
+
+	merged, err := dedupPinned(ctx, ms)
+	if err != nil {
+		t.Fatalf("dedupPinned: %v", err)
+	}
+	if merged != 0 {
+		t.Fatalf("promoted-involving pairs are the guard's job; want 0 merged, got %d", merged)
+	}
+	if !pinPinned(t, ctx, ms, newer) {
+		t.Errorf("promoted pin must stay pinned")
+	}
+	if !pinPinned(t, ctx, ms, older) {
+		t.Errorf("non-promoted side must stay pinned until the guard resolves the pair")
+	}
+}
+
+func TestPromotedGuardCatchesTombstonedPromoted(t *testing.T) {
+	ms := newTestStoreCmd(t)
+	ctx := context.Background()
+	// The established flow tombstones a pin after promotion: mark promoted,
+	// then unpin. The guard must still compare against it.
+	pid := pinStable(t, ctx, ms, testPromotedRule)
+	markPromoted(t, ctx, ms, pid)
+	if _, err := ms.Unpin(ctx, pid); err != nil {
+		t.Fatalf("Unpin promoted: %v", err)
+	}
+	did := pinStable(t, ctx, ms, testPromotedDupVariant)
+
+	pins, err := ms.ListPinned(ctx)
+	if err != nil {
+		t.Fatalf("ListPinned: %v", err)
+	}
+	promoted, err := promotedPins(ctx, ms)
+	if err != nil {
+		t.Fatalf("promotedPins: %v", err)
+	}
+	if len(promoted) != 1 {
+		t.Fatalf("tombstoned promoted rule must stay in the promoted sweep, got %d", len(promoted))
+	}
+	dups := promotedDuplicatePins(pins, promoted, curateDedupThreshold)
+	if len(dups) != 1 || dups[did] != pid {
+		t.Fatalf("want %s rejected as duplicate of tombstoned %s, got %v", did, pid, dups)
+	}
+	if n := rejectPromotedDuplicates(ctx, ms, dups); n != 1 {
+		t.Fatalf("want 1 unpin, got %d", n)
+	}
+	if pinPinned(t, ctx, ms, did) {
+		t.Errorf("duplicate of tombstoned promoted rule should be unpinned")
+	}
+	// the dup never reaches the candidate queue
+	if cands, err := promotionCandidates(ctx, ms, 1); err != nil || len(cands) != 0 {
+		t.Errorf("rejected dup leaked into candidates: %v err %v", cands, err)
+	}
+}
+
+func TestRejectPromotedDuplicatesFailOpen(t *testing.T) {
+	ms := newTestStoreCmd(t)
+	ctx := context.Background()
+	pid := pinStable(t, ctx, ms, testPromotedRule)
+	markPromoted(t, ctx, ms, pid)
+	did := pinStable(t, ctx, ms, testPromotedDupVariant)
+
+	// unknown ids fail safe (no error, no unpin of the promoted side)
+	good := map[string]string{did: pid, "never-existed": pid}
+	if n := rejectPromotedDuplicates(ctx, ms, good); n != 2 {
+		t.Errorf("both pins should unpin without error, got %d", n)
+	}
+	if !pinPinned(t, ctx, ms, pid) {
+		t.Errorf("promoted side must never be unpinned")
+	}
+
+	// closed store: every unpin fails, warn-and-continue, count reflects it
+	ms.Close()
+	if n := rejectPromotedDuplicates(ctx, ms, map[string]string{pid: pid}); n != 0 {
+		t.Errorf("closed store should fail open with count 0, got %d", n)
+	}
+}
+
+func TestPromotedDupReporting(t *testing.T) {
+	dups := map[string]string{"dup1": "prom1"}
+	out := promotedDupQueueLine(dups)
+	want := "MERGE DUP (1): dup1 duplicate of promoted prom1 — tombstoned; merge any wording nuance into the promoted rule's skill-file section before it ages out"
+	if out != want {
+		t.Errorf("queue line mismatch:\n got %q\nwant %q", out, want)
+	}
+	rejLines := promotedDupStdoutLines(dups)
+	if len(rejLines) != 1 || rejLines[0] != "  rejected: dup1 duplicate-of prom1" {
+		t.Errorf("stdout rejection lines mismatch, got %v", rejLines)
+	}
+}
