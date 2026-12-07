@@ -1005,7 +1005,7 @@ func curateCmd() *cobra.Command {
 					//    promotions AND conflict resolutions to the session agent automatically.
 					queueParts := []string{}
 					if len(candidates) > 0 {
-						queueParts = append(queueParts, fmt.Sprintf("AUTO-PROMOTE (%d) these pins into matching instruction/skill files at session start, then tombstone each: %s",
+						queueParts = append(queueParts, fmt.Sprintf("SYSTEM PROMOTES (%d) these pins automatically during the nightly sweep — the session agent does not write skill files; review duties: resolve any flagged conflicts, verify the promoted rules' wording for accuracy, and assign a better target where the auto-resolved skill is wrong, via llmem update <id> --metadata {\"promote_target\":\"<skill>\"}: %s",
 							len(candidates), strings.Join(candidates, ", ")))
 					}
 					if len(pairs) > 0 {
@@ -1108,8 +1108,8 @@ func promotionCandidates(ctx context.Context, ms *store.MemoryStore, rounds int)
 	for _, m := range pins {
 		bumpPinRounds(ctx, ms, m)
 	}
-	// Candidates persist across runs so they accumulate in the queue; the session
-	// agent marks metadata {"promoted": true} after promotion lands.
+	// Candidates persist across runs so they accumulate in the queue; llmem promote
+	// marks metadata {"promoted": true} on each pin after its rule text lands in a skill.
 	eligible := selectPromotable(pins, rounds)
 	out := make([]string, 0, len(eligible))
 	for _, m := range eligible {

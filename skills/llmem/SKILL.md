@@ -86,9 +86,15 @@ llmem pin <id>
 llmem pin <id> --target <skill>     # record promotion destination at pin time
 llmem unpin <id>
 
-# Promote curated pins into skill files (after pin survives 3+ curate runs)
+# Curate (nightly maintenance: prune, dedup, conflict flags, promotion candidates)
+llmem curate                     # writes a volatile PROMOTION QUEUE memory for the briefing
+llmem curate --prune=false       # run curation without pruning expired memories
+
+# Promote: the system promotes eligible pins during the nightly sweep;
+# sessions verify promoted wording and may set a better target manually
 llmem promote                       # auto-resolve: explicit target, topic match, or llmem-preferences skill
 llmem promote --target <skill>      # force a specific skill directory name
+llmem update <id> --metadata {"promote_target":"<skill>"}  # set the target for the next sweep
 
 When pinning a user-rule–flavored stable memory, set the target explicitly with `--target` (or `amend --pin-target`): the matching installed skill name, or `llmem-preferences` when the rule is a general preference — e.g. a cost rule is pinned with `--target llmem-preferences`. Targeted pins promote to that skill even when topic matching would pick a different one.
 
