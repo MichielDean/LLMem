@@ -21,7 +21,7 @@ A pin that has survived at least the configured number of curator runs (`curate_
 _Avoid_: nominee, pending promotion
 
 **Promoted duplicate**:
-A pinned memory that is not yet promoted but nearly duplicates an already-promoted pin's rule; curate rejects it at detection time rather than letting it reach the promotion queue.
+A pinned memory that is not yet promoted but nearly duplicates an already-promoted pin's rule, whether that promoted pin is still pinned or tombstoned after promotion; curate rejects it at detection time rather than letting it reach the promotion queue.
 _Avoid_: double pin, shadow rule
 
 **Promotion target**:

@@ -981,23 +981,32 @@ func curateCmd() *cobra.Command {
 						pruned = p
 					}
 
-					// 1. Dedup near-duplicate pinned memories (token-overlap Jaccard, threshold from migrate-types validation).
+					// 1. Promoted-dup guard: reject pinned near-duplicates of promoted
+					//    pins (pinned or tombstoned) BEFORE any other dedup, so the
+					//    guard is the single owner of promoted-dup resolution: rejected
+					//    pins neither bump curate_runs nor enter the queue, and the
+					//    promoted side is never unpinned. Rejections surface in stdout
+					//    and the PROMOTION QUEUE so wording nuance can be merged while
+					//    the tombstoned duplicate is still searchable.
+					pins, gErr := ms.ListPinned(ctx)
+					if gErr != nil {
+						return counts, "", fmt.Errorf("llmem: curate: promoted-dup: %w", gErr)
+					}
+					promoted, gErr := promotedPins(ctx, ms)
+					if gErr != nil {
+						return counts, "", fmt.Errorf("llmem: curate: promoted-dup: %w", gErr)
+					}
+					dups := promotedDuplicatePins(pins, promoted, curateDedupThreshold)
+					rejected := rejectPromotedDuplicates(ctx, ms, dups)
+
+					// 2. Dedup near-duplicate pinned memories (token-overlap Jaccard,
+					//    threshold from migrate-types validation) among non-promoted
+					//    pairs; the guard above already resolved everything involving
+					//    a promoted pin.
 					deduped, err := dedupPinned(ctx, ms)
 					if err != nil {
 						return counts, "", fmt.Errorf("llmem: curate: dedup: %w", err)
 					}
-
-					// 2. Promoted-dup guard: reject near-duplicates of promoted pins
-					//    BEFORE candidates, so rejected pins neither bump curate_runs
-					//    nor enter the queue. Rejections surface in stdout and the
-					//    PROMOTION QUEUE so wording nuance can be merged while the
-					//    tombstoned duplicate is still searchable.
-					pins, pErr := ms.ListPinned(ctx)
-					if pErr != nil {
-						return counts, "", fmt.Errorf("llmem: curate: promoted-dup: %w", pErr)
-					}
-					dups := promotedDuplicatePins(pins, curateDedupThreshold)
-					rejected := rejectPromotedDuplicates(ctx, ms, dups)
 
 					// 3. Report potential conflict pairs among pins (resolved semantically
 					//    by the session agent from the briefing — no keyword auto-tombstoning).
@@ -1025,18 +1034,6 @@ func curateCmd() *cobra.Command {
 						queueParts = append(queueParts, fmt.Sprintf("RESOLVE CONFLICTS (%d): inspect these pinned pairs for contradiction; supersede the stale one, keep both if consistent: %s",
 							len(pairs), strings.Join(pairs, "; ")))
 					}
-					if len(queueParts) > 0 {
-						summary := "PROMOTION QUEUE — " + strings.Join(queueParts, " | ")
-						if _, addErr := ms.Add(ctx, store.AddParams{
-							Type:       "volatile",
-							Content:    summary,
-							Source:     "curator",
-							Confidence: 0.9,
-						}); addErr != nil {
-							slog.Warn("llmem: curate: failed to write queue memory", "error", addErr)
-						}
-					}
-
 					if len(dups) > 0 {
 						queueParts = append(queueParts, promotedDupQueueLine(dups))
 					}
@@ -1081,8 +1078,9 @@ const curateDedupThreshold = 0.85
 
 // dedupPinned merges near-duplicate pinned memories: token-overlap Jaccard
 // >= curateDedupThreshold unpins the newer duplicate (tombstone semantics —
-// searchable, ages out of briefing). When exactly one pin of a pair is
-// promoted, the survivor is always the promoted pin regardless of age.
+// searchable, ages out of briefing). Pairs involving a promoted pin are
+// skipped: the promoted-dup guard in curateCmd (step 1) is the single owner
+// of promoted-dup resolution, and a promoted pin is never unpinned here.
 func dedupPinned(ctx context.Context, ms *store.MemoryStore) (int, error) {
 	pins, err := ms.ListPinned(ctx)
 	if err != nil {
@@ -1098,24 +1096,21 @@ func dedupPinned(ctx context.Context, ms *store.MemoryStore) (int, error) {
 			if mergd[pins[j].ID] {
 				continue
 			}
+			if _, promotedI, _ := pinPromotionMeta(pins[i]); promotedI {
+				continue
+			}
+			if _, promotedJ, _ := pinPromotionMeta(pins[j]); promotedJ {
+				continue
+			}
 			if tokenOverlap(pins[i].Content, pins[j].Content) >= curateDedupThreshold {
-				_, promotedI, _ := pinPromotionMeta(pins[i])
-				_, promotedJ, _ := pinPromotionMeta(pins[j])
-				// Promoted wins: the non-promoted side is unpinned when
-				// exactly one side is promoted; otherwise the newer (j).
+				// Non-promoted pair: the newer (j) side is unpinned.
 				victim := pins[j]
-				if !promotedI && promotedJ {
-					victim = pins[i]
-				}
 				if _, err := ms.Unpin(ctx, victim.ID); err != nil {
 					slog.Warn("llmem: curate: dedup: unpin duplicate failed", "id", victim.ID, "error", err)
 					continue
 				}
 				mergd[victim.ID] = true
 				merged++
-				if victim == pins[i] {
-					break
-				}
 			}
 		}
 	}
@@ -1143,22 +1138,42 @@ func flagPinConflicts(ctx context.Context, ms *store.MemoryStore) (conflicts int
 	return conflicts, pairs, nil
 }
 
-// promotedDuplicatePins returns the pinned memories that are NOT promoted and
-// whose tokenOverlap with some promoted pin is >= threshold. Pure: it reads
-// pins only and never mutates pins or their Metadata. The returned map pairs
-// each rejected pin id with the promoted pin id it duplicates — when multiple
-// promoted pins qualify, the first promoted pin in slice order wins
-// (deterministic). Returns an empty (non-nil) map when no promoted pins
-// exist or nothing qualifies; keys are never a promoted pin's own id.
-// Precondition: threshold in [0, 1].
-func promotedDuplicatePins(pins []*store.Memory, threshold float64) map[string]string {
-	rejects := map[string]string{}
+// promotedPins returns every stable memory carrying promoted metadata —
+// whether currently pinned or tombstoned by the post-promotion unpin (Unpin
+// leaves the row in the store with a recomputed TTL). The full-store sweep is
+// what lets the promoted-dup guard also catch near-duplicates of rules that
+// were promoted and tombstoned in an earlier curate run. Expired tombstones
+// are pruned earlier in the same run, so the sweep sees only live rows.
+func promotedPins(ctx context.Context, ms *store.MemoryStore) ([]*store.Memory, error) {
+	total, err := ms.Count(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	all, err := ms.ListAll(ctx, store.ListParams{Type: "stable", ValidOnly: false, Limit: total + 1})
+	if err != nil {
+		return nil, err
+	}
 	var promoted []*store.Memory
-	for _, m := range pins {
+	for _, m := range all {
 		if _, isPromoted, _ := pinPromotionMeta(m); isPromoted {
 			promoted = append(promoted, m)
 		}
 	}
+	return promoted, nil
+}
+
+// promotedDuplicatePins returns the pinned memories that are NOT promoted and
+// whose tokenOverlap with some promoted memory is >= threshold. Both sides
+// come from the caller: pins from ListPinned, promoted from promotedPins
+// (pinned or tombstoned). Pure: it reads memories only and never mutates
+// them or their Metadata. The returned map pairs each rejected pin id with
+// the promoted pin id it duplicates — when multiple promoted memories
+// qualify, the first in promoted slice order wins (deterministic). Returns
+// an empty (non-nil) map when no promoted memories exist or nothing
+// qualifies; keys are never a promoted pin's own id.
+// Precondition: threshold in [0, 1].
+func promotedDuplicatePins(pins []*store.Memory, promoted []*store.Memory, threshold float64) map[string]string {
+	rejects := map[string]string{}
 	for _, m := range pins {
 		if _, isPromoted, _ := pinPromotionMeta(m); isPromoted {
 			continue
