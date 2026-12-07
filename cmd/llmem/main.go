@@ -1108,8 +1108,8 @@ func promotionCandidates(ctx context.Context, ms *store.MemoryStore, rounds int)
 	for _, m := range pins {
 		bumpPinRounds(ctx, ms, m)
 	}
-	// Candidates persist across runs so they accumulate in the queue; the session
-	// agent marks metadata {"promoted": true} after promotion lands.
+	// Candidates persist across runs so they accumulate in the queue; llmem promote
+	// marks metadata {"promoted": true} on each pin after its rule text lands in a skill.
 	eligible := selectPromotable(pins, rounds)
 	out := make([]string, 0, len(eligible))
 	for _, m := range eligible {
