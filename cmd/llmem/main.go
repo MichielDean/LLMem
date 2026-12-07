@@ -966,64 +966,75 @@ func curateCmd() *cobra.Command {
 				return err
 			}
 			defer ms.Close()
-
 			ctx := context.Background()
-			var pruned int
-			if pruneVal {
-				pruned, err = ms.PruneExpired(ctx)
-				if err != nil {
-					return fmt.Errorf("llmem: curate: prune: %w", err)
-				}
-			}
 
-			// 1. Dedup near-duplicate pinned memories (token-overlap Jaccard, threshold from migrate-types validation).
-			deduped, err := dedupPinned(ctx, ms)
-			if err != nil {
-				return fmt.Errorf("llmem: curate: dedup: %w", err)
-			}
+			return recordRun(ms, &store.RecordParams{Command: store.MaintenanceCommandCurate},
+				func() (store.MaintenanceRunCounts, store.MaintenanceOutcome, error) {
+					counts := store.MaintenanceRunCounts{}
+					var pruned int
+					if pruneVal {
+						p, pErr := ms.PruneExpired(ctx)
+						if pErr != nil {
+							return counts, "", fmt.Errorf("llmem: curate: prune: %w", pErr)
+						}
+						pruned = p
+					}
 
-			// 2. Report potential conflict pairs among pins (resolved semantically
-			//    by the session agent from the briefing — no keyword auto-tombstoning).
-			conflicts, pairs, err := flagPinConflicts(ctx, ms)
-			if err != nil {
-				return fmt.Errorf("llmem: curate: conflicts: %w", err)
-			}
+					// 1. Dedup near-duplicate pinned memories (token-overlap Jaccard, threshold from migrate-types validation).
+					deduped, err := dedupPinned(ctx, ms)
+					if err != nil {
+						return counts, "", fmt.Errorf("llmem: curate: dedup: %w", err)
+					}
 
-			// 3. Promotion candidates: non-conflicted pins that are not already promoted,
-			//    tracked via a per-pin round counter in metadata.
-			candidates, err := promotionCandidates(ctx, ms, autoPinRounds)
-			if err != nil {
-				return fmt.Errorf("llmem: curate: candidates: %w", err)
-			}
+					// 2. Report potential conflict pairs among pins (resolved semantically
+					//    by the session agent from the briefing — no keyword auto-tombstoning).
+					conflicts, pairs, err := flagPinConflicts(ctx, ms)
+					if err != nil {
+						return counts, "", fmt.Errorf("llmem: curate: conflicts: %w", err)
+					}
 
-			// 4. Write a volatile work-queue memory so the next briefing surfaces
-			//    promotions AND conflict resolutions to the session agent automatically.
-			queueParts := []string{}
-			if len(candidates) > 0 {
-				queueParts = append(queueParts, fmt.Sprintf("AUTO-PROMOTE (%d) these pins into matching instruction/skill files at session start, then tombstone each: %s",
-					len(candidates), strings.Join(candidates, ", ")))
-			}
-			if len(pairs) > 0 {
-				queueParts = append(queueParts, fmt.Sprintf("RESOLVE CONFLICTS (%d): inspect these pinned pairs for contradiction; supersede the stale one, keep both if consistent: %s",
-					len(pairs), strings.Join(pairs, "; ")))
-			}
-			if len(queueParts) > 0 {
-				summary := "PROMOTION QUEUE — " + strings.Join(queueParts, " | ")
-				if _, addErr := ms.Add(ctx, store.AddParams{
-					Type:       "volatile",
-					Content:    summary,
-					Source:     "curator",
-					Confidence: 0.9,
-				}); addErr != nil {
-					slog.Warn("llmem: curate: failed to write queue memory", "error", addErr)
-				}
-			}
+					// 3. Promotion candidates: non-conflicted pins that are not already promoted,
+					//    tracked via a per-pin round counter in metadata.
+					candidates, err := promotionCandidates(ctx, ms, autoPinRounds)
+					if err != nil {
+						return counts, "", fmt.Errorf("llmem: curate: candidates: %w", err)
+					}
+					counts.CandidatesChecked = len(candidates)
 
-			fmt.Printf("curate: pruned=%d deduped=%d conflicts=%d candidates=%d\n", pruned, deduped, conflicts, len(candidates))
-			for _, id := range candidates {
-				fmt.Printf("  candidate: %s\n", id)
-			}
-			return nil
+					// 4. Write a volatile work-queue memory so the next briefing surfaces
+					//    promotions AND conflict resolutions to the session agent automatically.
+					queueParts := []string{}
+					if len(candidates) > 0 {
+						queueParts = append(queueParts, fmt.Sprintf("AUTO-PROMOTE (%d) these pins into matching instruction/skill files at session start, then tombstone each: %s",
+							len(candidates), strings.Join(candidates, ", ")))
+					}
+					if len(pairs) > 0 {
+						queueParts = append(queueParts, fmt.Sprintf("RESOLVE CONFLICTS (%d): inspect these pinned pairs for contradiction; supersede the stale one, keep both if consistent: %s",
+							len(pairs), strings.Join(pairs, "; ")))
+					}
+					if len(queueParts) > 0 {
+						summary := "PROMOTION QUEUE — " + strings.Join(queueParts, " | ")
+						if _, addErr := ms.Add(ctx, store.AddParams{
+							Type:       "volatile",
+							Content:    summary,
+							Source:     "curator",
+							Confidence: 0.9,
+						}); addErr != nil {
+							slog.Warn("llmem: curate: failed to write queue memory", "error", addErr)
+						}
+					}
+
+					fmt.Printf("curate: pruned=%d deduped=%d conflicts=%d candidates=%d\n", pruned, deduped, conflicts, len(candidates))
+					for _, id := range candidates {
+						fmt.Printf("  candidate: %s\n", id)
+					}
+
+					outcome := store.MaintenanceOutcomeSuccess
+					if pruned+deduped+conflicts+len(candidates) == 0 {
+						outcome = store.MaintenanceOutcomeSkippedEmpty
+					}
+					return counts, outcome, nil
+				})
 		},
 	}
 	cmd.Flags().IntVar(&autoPinRounds, "auto-pin-rounds", 3, "Curator runs a pin must survive before becoming a promotion candidate")
@@ -1187,6 +1198,7 @@ const (
 func promoteCmd() *cobra.Command {
 	var force string
 	var skillsDir string
+	var dryRun bool
 	cmd := &cobra.Command{
 		Use:   "promote",
 		Short: "Write promotion-eligible pinned rules into matching skill files",
@@ -1197,6 +1209,33 @@ func promoteCmd() *cobra.Command {
 			}
 			defer ms.Close()
 			ctx := context.Background()
+
+			if dryRun {
+				// Verification mode: resolve and print, write nothing — no skill
+				// files, no metadata updates, no run records. Always exits 0.
+				eligible, err := promotablePins(ctx, ms, promoteMinRounds)
+				if err != nil {
+					return fmt.Errorf("llmem: promote: candidates: %w", err)
+				}
+				root := skillsDir
+				if root == "" {
+					home, homeErr := os.UserHomeDir()
+					if homeErr != nil {
+						return fmt.Errorf("llmem: promote: resolve home: %w", homeErr)
+					}
+					root = filepath.Join(home, ".agents", "skills")
+				}
+				for _, m := range eligible {
+					targetPath, skillName, ok := resolvePromoteTarget(*m, root, force)
+					if !ok {
+						fmt.Printf("dry-run: unresolved: %s\n", m.ID)
+						continue
+					}
+					_ = targetPath
+					fmt.Printf("dry-run: %s -> %s\n", m.ID, skillName)
+				}
+				return nil
+			}
 
 			if force != "" && !validSkillTarget(force) {
 				return fmt.Errorf("llmem: promote: invalid target: %s", force)
@@ -1211,44 +1250,93 @@ func promoteCmd() *cobra.Command {
 				return nil
 			}
 
-			root := skillsDir
-			if root == "" {
-				home, homeErr := os.UserHomeDir()
-				if homeErr != nil {
-					return fmt.Errorf("llmem: promote: resolve home: %w", homeErr)
-				}
-				root = filepath.Join(home, ".agents", "skills")
-			}
+			params := &store.RecordParams{Command: store.MaintenanceCommandPromote}
+			return recordRun(ms, params, func() (store.MaintenanceRunCounts, store.MaintenanceOutcome, error) {
+				counts := store.MaintenanceRunCounts{}
 
-			for _, m := range eligible {
-				targetPath, skillName, ok := resolvePromoteTarget(*m, root, force)
-				if !ok {
-					// Only explicitly named targets can fail resolution; leave the
-					// pin unmarked and report it (exit 0 — per-pin, not fatal).
-					fmt.Printf("unresolved: %s\n", m.ID)
-					continue
+				if force != "" && (strings.ContainsAny(force, `/\`) || strings.Contains(force, "..")) {
+					return counts, "", fmt.Errorf("llmem: promote: invalid target: %s", force)
 				}
-				heading := m.Source
-				if heading == "" {
-					heading = skillName
+
+				eligible, err := promotablePins(ctx, ms, promoteMinRounds)
+				if err != nil {
+					return counts, "", fmt.Errorf("llmem: promote: candidates: %w", err)
 				}
-				if err := writePromotedRule(targetPath, heading, m.Content); err != nil {
-					return err
+				if len(eligible) == 0 {
+					fmt.Println("promote: nothing to promote")
+					return counts, store.MaintenanceOutcomeSkippedEmpty, nil
 				}
-				if err := ms.UpdateMetadata(ctx, m.ID, map[string]any{"promoted": true}); err != nil {
-					// The rule stays in the file; the next run is a no-op at the
-					// write step (idempotent) and re-attempts marking.
-					slog.Warn("llmem: promote: marking failed", "id", m.ID, "error", err)
-					continue
+				counts.CandidatesChecked = len(eligible)
+
+				root := skillsDir
+				if root == "" {
+					home, homeErr := os.UserHomeDir()
+					if homeErr != nil {
+						return counts, "", fmt.Errorf("llmem: promote: resolve home: %w", homeErr)
+					}
+					root = filepath.Join(home, ".agents", "skills")
 				}
-				fmt.Printf("promoted: %s -> %s\n", m.ID, skillName)
-			}
-			return nil
+
+				targets := []store.RunTarget{}
+				for _, m := range eligible {
+					targetPath, skillName, ok := resolvePromoteTarget(*m, root, force)
+					if !ok {
+						// Only explicitly named targets can fail resolution; leave the
+						// pin unmarked and report it (exit 0 — per-pin, not fatal).
+						fmt.Printf("unresolved: %s\n", m.ID)
+						counts.Failed++
+						continue
+					}
+					heading := m.Source
+					if heading == "" {
+						heading = skillName
+					}
+					if err := writePromotedRule(targetPath, heading, m.Content); err != nil {
+						return counts, "", err
+					}
+					if err := ms.UpdateMetadata(ctx, m.ID, map[string]any{"promoted": true}); err != nil {
+						// The rule stays in the file; the next run is a no-op at the
+						// write step (idempotent) and re-attempts marking.
+						slog.Warn("llmem: promote: marking failed", "id", m.ID, "error", err)
+						counts.Failed++
+						continue
+					}
+					counts.Promoted++
+					targets = append(targets, store.RunTarget{PinID: m.ID, SkillName: skillName, Section: heading})
+					fmt.Printf("promoted: %s -> %s\n", m.ID, skillName)
+				}
+				params.Targets = targets
+				return counts, store.MaintenanceOutcomeSuccess, nil
+			})
 		},
 	}
 	cmd.Flags().StringVar(&force, "target", "", "Write eligible pins into this skill directory name (no path separators)")
 	cmd.Flags().StringVar(&skillsDir, "skills-dir", "", "Override the skills root directory (default: ~/.agents/skills)")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Print resolved targets without writing skill files, metadata, or run records")
 	return cmd
+}
+
+// recordRun wraps run() (the existing RunE body), records one maintenance_runs
+// row based on its result or error, and returns run's error unchanged.
+// run() returns the outcome itself (store.MaintenanceOutcome) so each command
+// derives skipped-empty at its own single decision point — the helper never
+// re-derives it from counts. A non-nil error overrides the recorded outcome to
+// store.MaintenanceOutcomeError with err.Error() in error_details.
+// params carries the command name and targets (filled by the run closure for
+// promote); failure to record is non-fatal — an audit write never breaks the
+// audit subject.
+func recordRun(ms *store.MemoryStore, params *store.RecordParams, run func() (store.MaintenanceRunCounts, store.MaintenanceOutcome, error)) error {
+	counts, outcome, runErr := run()
+	params.Counts = counts
+	params.Outcome = outcome
+	if runErr != nil {
+		params.Outcome = store.MaintenanceOutcomeError
+		params.ErrorDetails = runErr.Error()
+	}
+	if recErr := ms.RecordMaintenanceRun(context.Background(), *params); recErr != nil {
+		slog.Warn(fmt.Sprintf("llmem: %s: run record failed", params.Command), "error", recErr)
+	}
+	return runErr
 }
 
 // promotablePins returns pinned stable memories eligible for promotion:

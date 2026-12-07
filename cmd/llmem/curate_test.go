@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/MichielDean/LLMem/internal/store"
@@ -179,5 +181,95 @@ func TestCurate_BumpThenSelectOrderPreserved(t *testing.T) {
 	mP, _ := ms.Get(ctx, idP, false)
 	if v, ok := mP.Metadata["curate_runs"].(float64); !ok || int(v) != 5 {
 		t.Errorf("promoted pin must not be bumped: curate_runs=%v", mP.Metadata["curate_runs"])
+	}
+}
+
+// runCurate executes the curate command with the given args, capturing stdout.
+func runCurate(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	var err error
+	out := captureStdout(t, func() {
+		cmd := curateCmd()
+		cmd.SetArgs(args)
+		err = cmd.Execute()
+	})
+	return out, err
+}
+
+func TestCurateRecordsRuns(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("empty store records skipped-empty", func(t *testing.T) {
+		ms := newTestStoreCmd(t)
+		out, err := runCurate(t, "--prune=false")
+		if err != nil {
+			t.Fatalf("curate: %v: %s", err, out)
+		}
+		runs, err := ms.ListMaintenanceRuns(ctx, 0)
+		if err != nil {
+			t.Fatalf("ListMaintenanceRuns: %v", err)
+		}
+		if len(runs) != 1 {
+			t.Fatalf("expected 1 run row, got %d", len(runs))
+		}
+		if runs[0].Command != store.MaintenanceCommandCurate {
+			t.Errorf("command = %q", runs[0].Command)
+		}
+		if runs[0].Outcome != store.MaintenanceOutcomeSkippedEmpty {
+			t.Errorf("outcome = %q, want skipped-empty", runs[0].Outcome)
+		}
+		if runs[0].Counts != (store.MaintenanceRunCounts{}) {
+			t.Errorf("counts = %+v, want zero on an empty store", runs[0].Counts)
+		}
+	})
+
+	t.Run("candidate store records success with counts", func(t *testing.T) {
+		ms := newTestStoreCmd(t)
+		addPinnedPin(t, ms, "candidate rule write error messages in lowercase", "src", map[string]any{"curate_runs": float64(3)})
+		out, err := runCurate(t, "--prune=false")
+		if err != nil {
+			t.Fatalf("curate: %v: %s", err, out)
+		}
+		runs, err := ms.ListMaintenanceRuns(ctx, 0)
+		if err != nil {
+			t.Fatalf("ListMaintenanceRuns: %v", err)
+		}
+		if len(runs) != 1 {
+			t.Fatalf("expected 1 run row, got %d", len(runs))
+		}
+		if runs[0].Outcome != store.MaintenanceOutcomeSuccess {
+			t.Errorf("outcome = %q, want success", runs[0].Outcome)
+		}
+		if runs[0].Counts.CandidatesChecked != 1 {
+			t.Errorf("candidates_checked = %d, want 1", runs[0].Counts.CandidatesChecked)
+		}
+		if runs[0].Counts.Promoted != 0 || runs[0].Counts.Failed != 0 {
+			t.Errorf("curate emits candidates only; promoted/failed must be 0: %+v", runs[0].Counts)
+		}
+	})
+}
+
+func TestRecordRunHelperErrorPath(t *testing.T) {
+	ms := newTestStoreCmd(t)
+	runErr := fmt.Errorf("llmem: curate: prune: exploded")
+	err := recordRun(ms, &store.RecordParams{Command: store.MaintenanceCommandCurate},
+		func() (store.MaintenanceRunCounts, store.MaintenanceOutcome, error) {
+			return store.MaintenanceRunCounts{}, store.MaintenanceOutcomeSuccess, runErr
+		})
+	if err != runErr {
+		t.Fatalf("recordRun must return the original error unchanged, got %v", err)
+	}
+	runs, err := ms.ListMaintenanceRuns(context.Background(), 0)
+	if err != nil {
+		t.Fatalf("ListMaintenanceRuns: %v", err)
+	}
+	if len(runs) != 1 {
+		t.Fatalf("expected 1 error run row, got %d", len(runs))
+	}
+	if runs[0].Outcome != store.MaintenanceOutcomeError {
+		t.Errorf("outcome = %q, want error", runs[0].Outcome)
+	}
+	if !strings.Contains(runs[0].ErrorDetails, "prune: exploded") {
+		t.Errorf("error details = %q", runs[0].ErrorDetails)
 	}
 }
