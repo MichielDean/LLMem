@@ -750,8 +750,25 @@ func metricsCmd() *cobra.Command {
 	}
 }
 
+// writePinTarget validates a skill target name and records it as the pin's
+// promotion destination (promoteTargetMetaKey metadata). subcmd is the CLI
+// subcommand issuing the write ("pin" or "amend") used in the error prefix.
+// Validation failure returns an invalid target error; a metadata write
+// failure is wrapped with target write context while the pin itself stays
+// applied, so re-running the pin/retarget is idempotent.
+func writePinTarget(ctx context.Context, w metadataWriter, subcmd, id, target string) error {
+	if !validSkillTarget(target) {
+		return fmt.Errorf("llmem: %s: invalid target: %s", subcmd, target)
+	}
+	if err := w.UpdateMetadata(ctx, id, map[string]any{promoteTargetMetaKey: target}); err != nil {
+		return fmt.Errorf("llmem: %s: target write: %w", subcmd, err)
+	}
+	return nil
+}
+
 func pinCmd() *cobra.Command {
-	return &cobra.Command{
+	var target string
+	cmd := &cobra.Command{
 		Use:   "pin <id>",
 		Short: "Pin a stable memory (exempt from TTL pruning)",
 		Args:  cobra.ExactArgs(1),
@@ -762,17 +779,28 @@ func pinCmd() *cobra.Command {
 			}
 			defer ms.Close()
 
-			ok, err := ms.Pin(context.Background(), args[0])
+			ctx := context.Background()
+			if target != "" && !validSkillTarget(target) {
+				return fmt.Errorf("llmem: pin: invalid target: %s", target)
+			}
+			ok, err := ms.Pin(ctx, args[0])
 			if err != nil {
 				return err
 			}
 			if !ok {
 				return fmt.Errorf("llmem: pin: memory %s not found", args[0])
 			}
+			if target != "" {
+				if err := writePinTarget(ctx, ms, "pin", args[0], target); err != nil {
+					return err
+				}
+			}
 			fmt.Printf("Pinned %s\n", args[0])
 			return nil
 		},
 	}
+	cmd.Flags().StringVar(&target, "target", "", "Record this skill directory name as the pin's promotion destination (promote --target at promote time still wins; re-running with a new target re-targets the pin; no path separators)")
+	return cmd
 }
 
 func unpinCmd() *cobra.Command {
@@ -832,9 +860,10 @@ func briefCmd() *cobra.Command {
 func amendCmd() *cobra.Command {
 	var (
 		volatileText string
-		pinIDs        []string
-		unpinIDs       []string
-		pruneOnly      bool
+		pinIDs       []string
+		unpinIDs     []string
+		pruneOnly    bool
+		pinTarget    string
 	)
 	cmd := &cobra.Command{
 		Use:   "amend",
@@ -869,6 +898,12 @@ func amendCmd() *cobra.Command {
 					continue
 				}
 				if ok {
+					if pinTarget != "" {
+						if terr := writePinTarget(ctx, ms, "amend", id, pinTarget); terr != nil {
+							slog.Warn("llmem: amend: pin target failed", "id", id, "error", terr)
+							continue
+						}
+					}
 					fmt.Printf("Pinned %s\n", id)
 				} else {
 					slog.Warn("llmem: amend: pin: memory not found", "id", id)
@@ -911,6 +946,7 @@ func amendCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&volatileText, "volatile", "", "Update volatile session-state memory with this content")
 	cmd.Flags().StringArrayVar(&pinIDs, "pin", nil, "Pin a stable memory by ID (repeatable)")
+	cmd.Flags().StringVar(&pinTarget, "pin-target", "", "Record this skill directory name as the promotion destination for every --pin id in this invocation (pin one rule per invocation when a target applies)")
 	cmd.Flags().StringArrayVar(&unpinIDs, "unpin", nil, "Unpin a stable memory by ID (repeatable)")
 	cmd.Flags().BoolVar(&pruneOnly, "prune-only", false, "Only run TTL pruning, skip briefing output")
 	return cmd
@@ -1124,6 +1160,11 @@ type metadataWriter interface {
 	UpdateMetadata(context.Context, string, map[string]any) error
 }
 
+// promoteTargetMetaKey is the metadata key storing a pin's promotion
+// destination skill name; written by pin/amend --target, read by
+// resolvePromoteTarget (single truth — no alternate key spelling).
+const promoteTargetMetaKey = "promote_target"
+
 // Constants for llmem promote.
 const (
 	// promoteMinRounds is the curate-run count a pin must reach before llmem
@@ -1157,7 +1198,7 @@ func promoteCmd() *cobra.Command {
 			defer ms.Close()
 			ctx := context.Background()
 
-			if force != "" && (strings.ContainsAny(force, `/\`) || strings.Contains(force, "..")) {
+			if force != "" && !validSkillTarget(force) {
 				return fmt.Errorf("llmem: promote: invalid target: %s", force)
 			}
 
@@ -1222,6 +1263,13 @@ func promotablePins(ctx context.Context, ms *store.MemoryStore, rounds int) ([]*
 	return selectPromotable(pins, rounds), nil
 }
 
+// validSkillTarget reports whether s is a writable skill directory name:
+// non-empty, no path separators ('/', '\\'), no "..". Mirrors the constraints
+// enforced at promote time by resolvePromoteTarget.
+func validSkillTarget(s string) bool {
+	return s != "" && !strings.ContainsAny(s, `/\`) && !strings.Contains(s, "..")
+}
+
 // resolvePromoteTarget resolves a pin's target skill file under skillsRoot.
 // Order: (1) forceTarget if non-empty → skillsRoot/<target>/SKILL.md;
 // (2) pin metadata "promote_target" (string), same expansion;
@@ -1234,14 +1282,14 @@ func promotablePins(ctx context.Context, ms *store.MemoryStore, rounds int) ([]*
 func resolvePromoteTarget(pin store.Memory, skillsRoot string, force string) (path, skillName string, ok bool) {
 	named := force
 	if named == "" {
-		if v, present := pin.Metadata["promote_target"]; present {
+		if v, present := pin.Metadata[promoteTargetMetaKey]; present {
 			if s, isStr := v.(string); isStr {
 				named = s
 			}
 		}
 	}
 	if named != "" {
-		if strings.ContainsAny(named, `/\`) || strings.Contains(named, "..") {
+		if !validSkillTarget(named) {
 			return "", "", false
 		}
 		p := filepath.Join(skillsRoot, named, "SKILL.md")

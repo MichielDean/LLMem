@@ -91,11 +91,12 @@ llmem brief [--max-lines N]
 Session-end cycle. Updates the volatile session-state memory, manages pins, prunes expired memories, and regenerates the briefing.
 
 ```bash
-llmem amend [--volatile TEXT] [--pin ID] [--unpin ID] [--prune-only]
+llmem amend [--volatile TEXT] [--pin ID] [--unpin ID] [--pin-target SKILL] [--prune-only]
 ```
 
 - `--volatile`: Update the volatile session-state memory with this content.
 - `--pin` / `--unpin`: Pin or unpin stable memories by ID (repeatable).
+- `--pin-target SKILL`: Record this skill directory name as the promotion destination for every `--pin` id in this invocation (see [`llmem pin`](#llmem-pin--llmem-unpin)). Pin one rule per invocation when a target applies; flagless pins are unchanged.
 - `--prune-only`: Only run TTL pruning, skip briefing output.
 
 ### `llmem update`
@@ -112,11 +113,13 @@ Memories expire automatically via TTL (the `--valid-until` timestamp); there is 
 ### `llmem pin` / `llmem unpin`
 
 ```bash
-llmem pin ID
+llmem pin ID [--target SKILL]
 llmem unpin ID
 ```
 
 Pinned stable memories are exempt from TTL pruning, so they stay visible in briefings long-term. Unpinning re-enables TTL pruning for that memory.
+
+- `--target SKILL`: Record this skill directory name as the pin's promotion destination, stored as the pin's `promote_target` metadata (resolved at promote time before topic matching — see [`llmem promote`](#llmem-promote)). Names containing path separators or `..` are rejected before the pin is applied; re-running with a new target re-targets the pin. Use this for user-rule–flavored pins so the rule lands in the intended skill — e.g. a general preference is pinned with `--target llmem-preferences`. Untargeted pins still promote via topic similarity or the preferences-skill fallback.
 
 Use `llmem amend --pin ID` / `--unpin ID` to manage pins as part of the session-end cycle.
 

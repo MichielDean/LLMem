@@ -16,6 +16,10 @@ _Avoid_: export, copy-out
 A pin that has survived at least the configured number of curator runs (`curate_runs` metadata >= threshold) and is not already promoted.
 _Avoid_: nominee, pending promotion
 
+**Promotion target**:
+The skill directory name recorded on a pin (`promote_target` metadata) that promotion resolves first, before topic similarity or the preferences-skill fallback.
+_Avoid_: destination, forced skill
+
 **Preferences skill**:
 The generated llmem-owned skill file (`llmem-preferences`) that receives promoted rules that do not match any installed skill's topic.
 _Avoid_: fallback skill, default target
