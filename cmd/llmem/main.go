@@ -1193,6 +1193,19 @@ const (
 	promoteSectionMarker = "<!-- llmem auto-generated section: %s -->"
 )
 
+// resolveSkillsRoot returns the skills directory to promote into: the explicit
+// skillsDir override, or ~/.agents/skills.
+func resolveSkillsRoot(skillsDir string) (string, error) {
+	if skillsDir != "" {
+		return skillsDir, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("llmem: promote: resolve home: %w", err)
+	}
+	return filepath.Join(home, ".agents", "skills"), nil
+}
+
 // promoteCmd writes promotion-eligible pinned rules into matching skill files:
 // explicit target, matching installed skill, or the generated llmem-preferences skill.
 func promoteCmd() *cobra.Command {
@@ -1210,6 +1223,11 @@ func promoteCmd() *cobra.Command {
 			defer ms.Close()
 			ctx := context.Background()
 
+			root, err := resolveSkillsRoot(skillsDir)
+			if err != nil {
+				return err
+			}
+
 			if dryRun {
 				// Verification mode: resolve and print, write nothing — no skill
 				// files, no metadata updates, no run records. Always exits 0.
@@ -1217,21 +1235,12 @@ func promoteCmd() *cobra.Command {
 				if err != nil {
 					return fmt.Errorf("llmem: promote: candidates: %w", err)
 				}
-				root := skillsDir
-				if root == "" {
-					home, homeErr := os.UserHomeDir()
-					if homeErr != nil {
-						return fmt.Errorf("llmem: promote: resolve home: %w", homeErr)
-					}
-					root = filepath.Join(home, ".agents", "skills")
-				}
 				for _, m := range eligible {
-					targetPath, skillName, ok := resolvePromoteTarget(*m, root, force)
+					_, skillName, ok := resolvePromoteTarget(*m, root, force)
 					if !ok {
 						fmt.Printf("dry-run: unresolved: %s\n", m.ID)
 						continue
 					}
-					_ = targetPath
 					fmt.Printf("dry-run: %s -> %s\n", m.ID, skillName)
 				}
 				return nil
@@ -1267,15 +1276,6 @@ func promoteCmd() *cobra.Command {
 					return counts, store.MaintenanceOutcomeSkippedEmpty, nil
 				}
 				counts.CandidatesChecked = len(eligible)
-
-				root := skillsDir
-				if root == "" {
-					home, homeErr := os.UserHomeDir()
-					if homeErr != nil {
-						return counts, "", fmt.Errorf("llmem: promote: resolve home: %w", homeErr)
-					}
-					root = filepath.Join(home, ".agents", "skills")
-				}
 
 				targets := []store.RunTarget{}
 				for _, m := range eligible {
