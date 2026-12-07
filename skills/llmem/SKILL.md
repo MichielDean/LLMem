@@ -84,6 +84,10 @@ llmem amend --prune-only  # just prune expired, skip briefing
 llmem pin <id>
 llmem unpin <id>
 
+# Promote curated pins into skill files (after pin survives 3+ curate runs)
+llmem promote                       # auto-resolve: explicit target, topic match, or llmem-preferences skill
+llmem promote --target <skill>      # force a specific skill directory name
+
 # Search memories (for exploratory queries only — briefing covers routine context)
 llmem search "query"
 llmem search "query" --type stable --limit 5

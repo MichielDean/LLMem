@@ -53,6 +53,7 @@ func main() {
 		briefCmd(),
 		amendCmd(),
 		curateCmd(),
+		promoteCmd(),
 		migrateTypesCmd(),
 
 		backfillEmbeddingsCmd(),
@@ -1048,36 +1049,284 @@ func flagPinConflicts(ctx context.Context, ms *store.MemoryStore) (conflicts int
 // promotionCandidates returns pins eligible for auto-promotion into instruction files:
 // a pin must survive `rounds` curator runs without being deduped/superseded.
 // Round counting lives in metadata ("curate_runs"), bumped on each run.
+// Call order is bump-then-select: the round bump runs per pin BEFORE the
+// eligibility check, so a pin bumped past the threshold this run is selected
+// on its post-bump count. A failed metadata bump is warn-and-continue: the
+// pin is still selected using the bumped in-memory count.
 func promotionCandidates(ctx context.Context, ms *store.MemoryStore, rounds int) ([]string, error) {
 	pins, err := ms.ListPinned(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var candidates []string
 	for _, m := range pins {
-		meta := map[string]any{}
-		for k, v := range m.Metadata {
-			meta[k] = v
-		}
-		if meta["promoted"] == true {
-			continue
-		}
-		runs := 0
-		if v, ok := meta["curate_runs"].(float64); ok {
-			runs = int(v)
-		}
-		runs++
-		meta["curate_runs"] = runs
-		if runs >= rounds {
-			candidates = append(candidates, m.ID)
-		}
-		if err := ms.UpdateMetadata(ctx, m.ID, meta); err != nil {
-			slog.Warn("llmem: curate: metadata bump failed", "id", m.ID, "error", err)
-		}
+		bumpPinRounds(ctx, ms, m)
 	}
 	// Candidates persist across runs so they accumulate in the queue; the session
 	// agent marks metadata {"promoted": true} after promotion lands.
-	return candidates, nil
+	eligible := selectPromotable(pins, rounds)
+	out := make([]string, 0, len(eligible))
+	for _, m := range eligible {
+		out = append(out, m.ID)
+	}
+	return out, nil
+}
+
+// pinPromotionMeta copies a memory's metadata and extracts the promotion
+// fields in one place: the merged map, whether the pin is already promoted,
+// and its curate_runs count (JSON-float, zero when absent or unparseable).
+func pinPromotionMeta(m *store.Memory) (meta map[string]any, promoted bool, runs int) {
+	meta = map[string]any{}
+	for k, v := range m.Metadata {
+		meta[k] = v
+	}
+	if v, ok := meta["curate_runs"].(float64); ok {
+		runs = int(v)
+	}
+	return meta, meta["promoted"] == true, runs
+}
+
+// bumpPinRounds increments a pin's curate_runs count: in memory first, then
+// persisted. Promoted pins are skipped entirely (curate never re-bumps them).
+// The in-memory bump happens unconditionally so selection uses the bumped
+// count even when the store write fails (failures are warned and dropped).
+func bumpPinRounds(ctx context.Context, w metadataWriter, m *store.Memory) {
+	meta, promoted, runs := pinPromotionMeta(m)
+	if promoted {
+		return
+	}
+	runs++
+	meta["curate_runs"] = float64(runs)
+	m.Metadata = meta
+	if err := w.UpdateMetadata(ctx, m.ID, meta); err != nil {
+		slog.Warn("llmem: curate: metadata bump failed", "id", m.ID, "error", err)
+	}
+}
+
+// selectPromotable filters pins eligible for promotion: curate_runs >= rounds
+// and not already promoted. Pure — it never mutates state or counters;
+// promoting marks metadata, round-bumping stays curate's job.
+func selectPromotable(pins []*store.Memory, rounds int) []*store.Memory {
+	out := []*store.Memory{}
+	for _, m := range pins {
+		_, promoted, runs := pinPromotionMeta(m)
+		if promoted || runs < rounds {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// metadataWriter is the subset of the store used for round-bumping; a concrete
+// *store.MemoryStore satisfies it, and tests inject a failing writer to force
+// UpdateMetadata failures.
+type metadataWriter interface {
+	UpdateMetadata(context.Context, string, map[string]any) error
+}
+
+// Constants for llmem promote.
+const (
+	// promoteMinRounds is the curate-run count a pin must reach before llmem
+	// promote writes it into a skill file (matches curate's --auto-pin-rounds default).
+	promoteMinRounds = 3
+	// promoteTopicThreshold is the minimum tokenOverlap score between a pin's
+	// text and a SKILL.md body for topic matching. Deliberately low because pin
+	// text and skill prose overlap weakly; tuned once here, nowhere else.
+	promoteTopicThreshold = 0.30
+	// preferencesSkillName is the dedicated generated skill that llmem promote
+	// owns and writes to when no better target matches.
+	preferencesSkillName = "llmem-preferences"
+	// promoteSectionMarker marks an auto-generated section inside a skill file;
+	// the %s placeholder is filled with the section key (source skill name).
+	promoteSectionMarker = "<!-- llmem auto-generated section: %s -->"
+)
+
+// promoteCmd writes promotion-eligible pinned rules into matching skill files:
+// explicit target, matching installed skill, or the generated llmem-preferences skill.
+func promoteCmd() *cobra.Command {
+	var force string
+	var skillsDir string
+	cmd := &cobra.Command{
+		Use:   "promote",
+		Short: "Write promotion-eligible pinned rules into matching skill files",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ms, err := openStore()
+			if err != nil {
+				return err
+			}
+			defer ms.Close()
+			ctx := context.Background()
+
+			if force != "" && (strings.ContainsAny(force, `/\`) || strings.Contains(force, "..")) {
+				return fmt.Errorf("llmem: promote: invalid target: %s", force)
+			}
+
+			eligible, err := promotablePins(ctx, ms, promoteMinRounds)
+			if err != nil {
+				return fmt.Errorf("llmem: promote: candidates: %w", err)
+			}
+			if len(eligible) == 0 {
+				fmt.Println("promote: nothing to promote")
+				return nil
+			}
+
+			root := skillsDir
+			if root == "" {
+				home, homeErr := os.UserHomeDir()
+				if homeErr != nil {
+					return fmt.Errorf("llmem: promote: resolve home: %w", homeErr)
+				}
+				root = filepath.Join(home, ".agents", "skills")
+			}
+
+			for _, m := range eligible {
+				targetPath, skillName, ok := resolvePromoteTarget(*m, root, force)
+				if !ok {
+					// Only explicitly named targets can fail resolution; leave the
+					// pin unmarked and report it (exit 0 — per-pin, not fatal).
+					fmt.Printf("unresolved: %s\n", m.ID)
+					continue
+				}
+				heading := m.Source
+				if heading == "" {
+					heading = skillName
+				}
+				if err := writePromotedRule(targetPath, heading, m.Content); err != nil {
+					return err
+				}
+				if err := ms.UpdateMetadata(ctx, m.ID, map[string]any{"promoted": true}); err != nil {
+					// The rule stays in the file; the next run is a no-op at the
+					// write step (idempotent) and re-attempts marking.
+					slog.Warn("llmem: promote: marking failed", "id", m.ID, "error", err)
+					continue
+				}
+				fmt.Printf("promoted: %s -> %s\n", m.ID, skillName)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&force, "target", "", "Write eligible pins into this skill directory name (no path separators)")
+	cmd.Flags().StringVar(&skillsDir, "skills-dir", "", "Override the skills root directory (default: ~/.agents/skills)")
+	return cmd
+}
+
+// promotablePins returns pinned stable memories eligible for promotion:
+// metadata curate_runs >= rounds and promoted != true. It never mutates state;
+// pins are selected without any bump. Returns an empty slice when no
+// pin qualifies.
+func promotablePins(ctx context.Context, ms *store.MemoryStore, rounds int) ([]*store.Memory, error) {
+	pins, err := ms.ListPinned(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return selectPromotable(pins, rounds), nil
+}
+
+// resolvePromoteTarget resolves a pin's target skill file under skillsRoot.
+// Order: (1) forceTarget if non-empty → skillsRoot/<target>/SKILL.md;
+// (2) pin metadata "promote_target" (string), same expansion;
+// (3) topic-similarity scan of every skillsRoot/*/SKILL.md using tokenOverlap
+// against the SKILL.md body — best score >= promoteTopicThreshold wins;
+// (4) fallback skillsRoot/llmem-preferences/SKILL.md, created on demand.
+// Steps (3) and (4) always resolve, so ok=false occurs ONLY when a target
+// named by step (1) or (2) is invalid (contains path separators or "..", or
+// fails paths.ValidateWritePath). The returned path is always under skillsRoot.
+func resolvePromoteTarget(pin store.Memory, skillsRoot string, force string) (path, skillName string, ok bool) {
+	named := force
+	if named == "" {
+		if v, present := pin.Metadata["promote_target"]; present {
+			if s, isStr := v.(string); isStr {
+				named = s
+			}
+		}
+	}
+	if named != "" {
+		if strings.ContainsAny(named, `/\`) || strings.Contains(named, "..") {
+			return "", "", false
+		}
+		p := filepath.Join(skillsRoot, named, "SKILL.md")
+		if _, err := paths.ValidateWritePath(p, "promote"); err != nil {
+			return "", "", false
+		}
+		return p, named, true
+	}
+
+	best := ""
+	bestScore := promoteTopicThreshold
+	entries, err := os.ReadDir(skillsRoot)
+	if err == nil {
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			p := filepath.Join(skillsRoot, e.Name(), "SKILL.md")
+			if _, err := paths.ValidateWritePath(p, "promote"); err != nil {
+				continue
+			}
+			body, err := os.ReadFile(p)
+			if err != nil {
+				continue
+			}
+			if score := tokenOverlap(pin.Content, string(body)); score > bestScore {
+				bestScore = score
+				best = e.Name()
+			}
+		}
+	}
+	if best != "" {
+		return filepath.Join(skillsRoot, best, "SKILL.md"), best, true
+	}
+
+	p := filepath.Join(skillsRoot, preferencesSkillName, "SKILL.md")
+	if _, err := paths.ValidateWritePath(p, "promote"); err != nil {
+		return "", "", false
+	}
+	return p, preferencesSkillName, true
+}
+
+// writePromotedRule appends a rule to a skill file verbatim under an
+// auto-generated section keyed by heading. Idempotent: if the rule text
+// already exists in the file it makes no edit and returns no error; a new
+// rule from an existing section is appended under that section rather than
+// duplicating the heading. A missing file is created with a header noting it
+// is maintained by llmem promote. Existing file content outside the appended
+// block is never rewritten. IO errors are wrapped as llmem: promote: write.
+func writePromotedRule(targetPath, heading, ruleText string) error {
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0700); err != nil {
+		return fmt.Errorf("llmem: promote: write: %s: mkdir: %w", targetPath, err)
+	}
+	content := ""
+	data, readErr := os.ReadFile(targetPath)
+	if readErr != nil && !os.IsNotExist(readErr) {
+		return fmt.Errorf("llmem: promote: write: %s: read: %w", targetPath, readErr)
+	}
+	content = string(data)
+	if strings.Contains(content, ruleText) {
+		return nil
+	}
+	sectionLine := fmt.Sprintf(promoteSectionMarker, heading)
+	var out string
+	if strings.Contains(content, sectionLine) {
+		out = strings.Replace(content, sectionLine, sectionLine+"\n"+ruleText, 1)
+	} else {
+		var sb strings.Builder
+		if content == "" {
+			sb.WriteString("# Managed skill additions\n\nSections below are maintained by llmem promote. Do not edit them manually.\n")
+		} else if !strings.HasSuffix(content, "\n") {
+			content += "\n"
+		}
+		sb.WriteString(content)
+		sb.WriteString("\n")
+		sb.WriteString(sectionLine)
+		sb.WriteString("\n")
+		sb.WriteString(ruleText)
+		sb.WriteString("\n")
+		out = sb.String()
+	}
+	if err := os.WriteFile(targetPath, []byte(out), 0644); err != nil {
+		return fmt.Errorf("llmem: promote: write: %s: %w", targetPath, err)
+	}
+	return nil
 }
 
 // tokenOverlap returns Jaccard similarity of word tokens (lowercased, punctuation-stripped).
