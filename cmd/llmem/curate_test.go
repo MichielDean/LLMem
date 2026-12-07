@@ -21,7 +21,10 @@ func latestCuratorQueue(t *testing.T, ms *store.MemoryStore) (*store.Memory, err
 	var found *store.Memory
 	for _, m := range mems {
 		if m.Source == "curator" && strings.HasPrefix(m.Content, "PROMOTION QUEUE — ") {
+			// ListAll orders by updated_at DESC, so the first match is the
+			// most recent queue memory.
 			found = m
+			break
 		}
 	}
 	if found == nil {
