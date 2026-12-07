@@ -313,7 +313,7 @@ func TestSetResetUmask(t *testing.T) {
 	// restores it. On non-Unix platforms these are no-ops, so we only
 	// test the round-trip, not the file permission effect.
 	origMask := setUmask(0o022) // Save whatever the current mask is
-	resetUmask(origMask)         // Restore it
+	resetUmask(origMask)        // Restore it
 
 	// Verify round-trip: set a known mask, read it back
 	saved := setUmask(0o177)
@@ -472,5 +472,68 @@ func TestHelpers_NowUTC(t *testing.T) {
 	_, err := time.Parse(time.RFC3339, result)
 	if err != nil {
 		t.Errorf("expected RFC3339 format, got %q: %v", result, err)
+	}
+}
+
+// TestMaintenanceRunsSchemaMigration verifies migration 012: maintenance_runs
+// exposes exactly its columns and an empty table lists as an empty slice.
+func TestMaintenanceRunsSchemaMigration(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "test_runs_schema.db")
+
+	ms, err := NewMemoryStore(StoreConfig{DBPath: dbPath, DisableVec: true})
+	if err != nil {
+		t.Fatalf("NewMemoryStore: %v", err)
+	}
+	defer ms.Close()
+
+	// maintenance_runs exposes exactly the nine columns of migration 012.
+	rows, err := ms.db.Query(`SELECT "name" FROM pragma_table_info('maintenance_runs')`)
+	if err != nil {
+		t.Fatalf("query maintenance_runs columns: %v", err)
+	}
+	defer rows.Close()
+
+	want := map[string]int{"id": 0, "command": 0, "outcome": 0, "candidates_checked": 0,
+		"promoted": 0, "failed": 0, "error_details": 0, "targets": 0, "created_at": 0}
+	var got []string
+	for rows.Next() {
+		var colName string
+		if err := rows.Scan(&colName); err != nil {
+			t.Fatalf("scan column name: %v", err)
+		}
+		got = append(got, colName)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate columns: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Errorf("expected exactly %d columns, got %d: %v", len(want), len(got), got)
+	}
+	for _, col := range got {
+		if _, ok := want[col]; !ok {
+			t.Errorf("unexpected column %q", col)
+		}
+	}
+	for _, missing := range []string{"id", "command", "outcome", "candidates_checked", "promoted", "failed", "error_details", "targets", "created_at"} {
+		var found bool
+		for _, col := range got {
+			if col == missing {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("expected column %q in maintenance_runs, not found", missing)
+		}
+	}
+
+	// Empty table lists as an empty slice, never an error.
+	runs, err := ms.ListMaintenanceRuns(context.Background(), 0)
+	if err != nil {
+		t.Fatalf("ListMaintenanceRuns on empty table: %v", err)
+	}
+	if len(runs) != 0 {
+		t.Errorf("expected empty list, got %d runs", len(runs))
 	}
 }

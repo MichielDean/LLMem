@@ -12,6 +12,10 @@ _Avoid_: sticky, permanent
 Writing a pin's rule text into an agent-facing skill file, making it a standing instruction rather than a briefing line.
 _Avoid_: export, copy-out
 
+**Maintenance run**:
+One recorded invocation of `llmem curate` or `llmem promote` with its outcome, counts, and promoted-pin targets.
+_Avoid_: audit log, run history
+
 **Promotion candidate**:
 A pin that has survived at least the configured number of curator runs (`curate_runs` metadata >= threshold) and is not already promoted.
 _Avoid_: nominee, pending promotion

@@ -175,16 +175,19 @@ llmem curate [--prune] [--auto-pin-rounds N]
 
 Curate marks promotion candidates by bumping the pin's `curate_runs` metadata and warns (without interrupting curation) if marking fails. It does not write anywhere else; the agent runs `llmem promote` to land the rules. See [GLOSSARY.md](../GLOSSARY.md) for pin, promotion, and preferences-skill terminology.
 
+Every curate invocation records one [maintenance run](GLOSSARY.md) row in the `maintenance_runs` table: timestamp, command (`curate`), outcome (`success`, `skipped-empty`, or `error`), candidate/promoted/failed counts, and error details when the outcome is `error`. See [Maintenance runs](#maintenance-runs).
+
 ### `llmem promote`
 
 Writes promotion-eligible pinned rules into agent-facing skill files. A pin is eligible when it is pinned, its `curate_runs` metadata is at least 3 (matching curate's threshold), and it is not already marked `promoted`.
 
 ```bash
-llmem promote [--target SKILL] [--skills-dir PATH] [--db PATH] [--json]
+llmem promote [--target SKILL] [--skills-dir PATH] [--db PATH] [--json] [--dry-run]
 ```
 
 - `--target SKILL`: Write all eligible pins into this skill directory name (for example `--target my-repo-guidelines`). Values containing path separators or `..` are rejected.
 - `--skills-dir PATH`: Override the skills root directory (default: `~/.agents/skills`).
+- `--dry-run`: Print the resolved target for each eligible pin (`dry-run: <pin-id> -> <skill-name>`, or `dry-run: unresolved: <pin-id>`) without writing skill files, pin metadata, or run records. Use it to verify target resolution before a real promote.
 
 Per pin, the target skill is resolved in this order:
 
@@ -200,5 +203,24 @@ Behavior:
 - Idempotent: re-running promote skips pins that are already marked, and the write step itself is a no-op when the rule is already present (marking is re-attempted if a previous run failed to mark).
 - An eligible pin whose explicitly named target (step 1 or 2) is invalid or fails the write-path safety checks is left unmarked and reported as `unresolved: <pin-id>`; this is per-pin, and the run continues with the remaining pins (the process exits 0).
 - Output: `promoted: <pin-id> -> <skill-name>` per written rule; `promote: nothing to promote` when no pin qualifies.
+- `--dry-run` writes nothing, so a dry run does not appear in maintenance run history.
+
+## Maintenance runs
+
+Both `curate` and `promote` append one row per invocation to the `maintenance_runs` SQLite table (added by migration 012; additive and safe on existing databases):
+
+| Column | Meaning |
+|---|---|
+| `id` | UUID of the run |
+| `command` | `curate` or `promote` |
+| `outcome` | `success`, `skipped-empty`, or `error` |
+| `candidates_checked` | Eligible items examined (candidates, or eligible pins) |
+| `promoted` | Items successfully written or marked |
+| `failed` | Items that failed (for example promote's `unresolved: <pin-id>`) |
+| `error_details` | Error message for the run or per-item failures (plain error text; no secrets) |
+| `targets` | JSON array of `{ PinID, SkillName, section heading }` describing where each promoted rule landed; nil targets are stored and returned as `[]` |
+| `created_at` | Row timestamp |
+
+`skipped-empty` means the command ran and had nothing to do (`promote: nothing to promote`). A run record is written even when a write error occurs; record failures surface only as a warning and never replace the original command error. Rows are read newest-first by `ListMaintenanceRuns`, with targets decoded from JSON (never raw JSON), and intended for consumption by the lobsterdog dashboard.
 
 
