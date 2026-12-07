@@ -229,8 +229,9 @@ llmem brief
 llmem amend --volatile "current state" --pin <memory-id>
 llmem unpin <memory-id>
 
-# Pin a stable memory (exempt from TTL pruning)
+# Pin a stable memory (exempt from TTL pruning); --target records where it promotes
 llmem pin <memory-id>
+llmem pin <memory-id> --target llmem-preferences
 
 # Extract memories from text or a file
 llmem extract --file notes.txt
