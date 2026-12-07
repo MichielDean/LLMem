@@ -88,7 +88,7 @@ llmem unpin <id>
 
 # Curate (nightly maintenance: prune, dedup, conflict flags, promotion candidates)
 llmem curate                     # writes a volatile PROMOTION QUEUE memory for the briefing
-llmem curate --prune-only        # prune expired only — skip briefing output
+llmem curate --prune=false       # run curation without pruning expired memories
 
 # Promote: the system promotes eligible pins during the nightly sweep;
 # sessions verify promoted wording and may set a better target manually
