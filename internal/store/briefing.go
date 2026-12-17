@@ -198,11 +198,7 @@ func (b *Briefing) Format() string {
 	sb.WriteString(fmt.Sprintf("- volatile: %d\n", h.VolatileTotal))
 	sb.WriteString(fmt.Sprintf("- log: %d\n", h.LogTotal))
 	if h.LastPruneAt != "" {
-		pruneDay := h.LastPruneAt
-		if len(pruneDay) >= 10 {
-			pruneDay = pruneDay[:10]
-		}
-		sb.WriteString(fmt.Sprintf("- last prune: %d deleted on %s\n", h.LastPrune, pruneDay))
+		sb.WriteString(fmt.Sprintf("- last prune: %d deleted on %s\n", h.LastPrune, briefingDate(h.LastPruneAt)))
 	} else {
 		sb.WriteString("- last prune: none recorded yet\n")
 	}
@@ -210,6 +206,19 @@ func (b *Briefing) Format() string {
 	sb.WriteString(fmt.Sprintf("- cold (never touched): %d\n", h.Cold))
 
 	return sb.String()
+}
+
+// briefingDate reduces a maintenance_runs created_at value (SQLite default
+// "YYYY-MM-DD HH:MM:SS" UTC) to its date part. Tolerates RFC3339 strings
+// and falls back to the full value when the format is unrecognized.
+func briefingDate(at string) string {
+	if day, _, found := strings.Cut(at, " "); found {
+		return day
+	}
+	if len(at) >= 10 {
+		return at[:10]
+	}
+	return at
 }
 
 // formatBriefingLine renders a single memory as a one-line entry.

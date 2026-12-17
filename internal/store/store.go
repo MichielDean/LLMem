@@ -155,6 +155,17 @@ func NewMemoryStore(cfg StoreConfig) (*MemoryStore, error) {
 		return nil, fmtErr("run migrations: %w", err)
 	}
 
+	// Prune-on-open: every store open deletes expired memories. This gives
+	// TTL expiry a deterministic trigger on every CLI command — no daemon
+	// needed, no background threads racing process exit. The delete is a
+	// single indexed-style WHERE over a small table; failure is a warning,
+	// never an open failure.
+	if dbPath != ":memory:" {
+		if _, err := ms.PruneExpired(context.Background()); err != nil {
+			slog.Warn("llmem: store: prune-on-open failed", "error", err)
+		}
+	}
+
 	// Fix FTS index if empty but memories exist
 	if err := ms.rebuildFTSIfEmpty(); err != nil {
 		slog.Warn("llmem: store: failed to rebuild FTS index", "error", err)
@@ -605,6 +616,11 @@ func (ms *MemoryStore) Unpin(ctx context.Context, id string) (bool, error) {
 
 // PruneExpired deletes all non-pinned memories where valid_until is in the past.
 // Pinned memories are always preserved. Returns the number of memories deleted.
+// Every open of the store prunes as an idle-safety net (prune-on-open), so
+// expired rows never outlive the command that opened the store. When a pass
+// deletes at least one memory it records a maintenance_runs row (command
+// "prune") making the delete count observable; zero-deletion passes record
+// nothing, so the table stays bounded.
 func (ms *MemoryStore) PruneExpired(ctx context.Context) (int, error) {
 	now := nowUTC()
 	result, err := ms.db.ExecContext(ctx,
@@ -626,26 +642,20 @@ func (ms *MemoryStore) PruneExpired(ctx context.Context) (int, error) {
 		)
 	}
 
-	return int(n), ms.recordPruneRun(ctx, int(n))
-}
+	// Recording is best-effort: a stats failure never turns a successful
+	// deletion into an error.
+	if n > 0 {
+		outcome := MaintenanceOutcomeSuccess
+		if err := ms.RecordMaintenanceRun(ctx, RecordParams{
+			Command: MaintenanceCommandPrune,
+			Outcome: outcome,
+			Counts:  MaintenanceRunCounts{CandidatesChecked: int(n)},
+		}); err != nil {
+			slog.Warn("llmem: store: pruned memories but failed to record the run", "error", err)
+		}
+	}
 
-// recordPruneRun persists one maintenance_runs row for a prune pass so the
-// dashboard can report what TTL pruning actually deleted (candidates_checked
-// = memories pruned). Recording is best-effort: a stats failure never turns
-// a successful deletion into an error.
-func (ms *MemoryStore) recordPruneRun(ctx context.Context, pruned int) error {
-	outcome := MaintenanceOutcomeSuccess
-	if pruned == 0 {
-		outcome = MaintenanceOutcomeSkippedEmpty
-	}
-	if err := ms.RecordMaintenanceRun(ctx, RecordParams{
-		Command: MaintenanceCommandPrune,
-		Outcome: outcome,
-		Counts:  MaintenanceRunCounts{CandidatesChecked: pruned},
-	}); err != nil {
-		return fmtErr("prune_expired: record run: %w", err)
-	}
-	return nil
+	return int(n), nil
 }
 
 // Delete removes a memory by ID and cascades to its relations.
