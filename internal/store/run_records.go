@@ -31,6 +31,7 @@ const (
 const (
 	MaintenanceCommandCurate  MaintenanceCommand = "curate"
 	MaintenanceCommandPromote MaintenanceCommand = "promote"
+	MaintenanceCommandPrune   MaintenanceCommand = "prune"
 )
 
 // validMaintenanceOutcomes is the authoritative set of outcome values.
@@ -44,6 +45,7 @@ var validMaintenanceOutcomes = map[MaintenanceOutcome]bool{
 var validMaintenanceCommands = map[MaintenanceCommand]bool{
 	MaintenanceCommandCurate:  true,
 	MaintenanceCommandPromote: true,
+	MaintenanceCommandPrune:   true,
 }
 
 // RunTarget records where a single promoted pin landed.

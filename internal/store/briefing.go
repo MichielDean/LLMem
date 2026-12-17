@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -44,6 +45,17 @@ type BriefingHealth struct {
 	VolatileTotal int
 	LogTotal      int
 	ExpiredCount  int
+	// DueSoon counts non-pinned memories whose valid_until falls within the
+	// next seven days — the store's real upcoming prune candidates.
+	DueSoon int
+	// Cold counts non-pinned stable/volatile memories never accessed since
+	// creation. These are the memories whose deadline is actually moving.
+	Cold int
+	// LastPrune reports how many memories the most recent TTL prune pass
+	// deleted. Deletions only happen on a prune run, so this is what makes
+	// expiry observable; LastPruneAt is when that pass ran.
+	LastPrune   int
+	LastPruneAt string
 }
 
 // GenerateBriefing assembles the session briefing from the memory store.
@@ -185,7 +197,17 @@ func (b *Briefing) Format() string {
 	sb.WriteString(fmt.Sprintf("- stable: %d (%d pinned)\n", h.StableTotal, h.StablePinned))
 	sb.WriteString(fmt.Sprintf("- volatile: %d\n", h.VolatileTotal))
 	sb.WriteString(fmt.Sprintf("- log: %d\n", h.LogTotal))
-	sb.WriteString(fmt.Sprintf("- expired: %d\n", h.ExpiredCount))
+	if h.LastPruneAt != "" {
+		pruneDay := h.LastPruneAt
+		if len(pruneDay) >= 10 {
+			pruneDay = pruneDay[:10]
+		}
+		sb.WriteString(fmt.Sprintf("- last prune: %d deleted on %s\n", h.LastPrune, pruneDay))
+	} else {
+		sb.WriteString("- last prune: none recorded yet\n")
+	}
+	sb.WriteString(fmt.Sprintf("- due within 7d: %d\n", h.DueSoon))
+	sb.WriteString(fmt.Sprintf("- cold (never touched): %d\n", h.Cold))
 
 	return sb.String()
 }
@@ -253,6 +275,37 @@ func (ms *MemoryStore) briefingHealth(ctx context.Context) (*BriefingHealth, err
 		return count, err
 	}
 
+	dueSoon := func() (int, error) {
+		var count int
+		deadline := time.Now().UTC().AddDate(0, 0, 7).Format(time.RFC3339)
+		err := ms.db.QueryRowContext(ctx,
+			`SELECT count(*) FROM "memories" WHERE "pinned" = 0 AND "valid_until" IS NOT NULL AND "valid_until" < ?`,
+			deadline,
+		).Scan(&count)
+		return count, err
+	}
+
+	countCold := func() (int, error) {
+		var count int
+		err := ms.db.QueryRowContext(ctx,
+			`SELECT count(*) FROM "memories" WHERE "pinned" = 0 AND "access_count" = 0 AND "type" IN ('stable', 'volatile')`,
+		).Scan(&count)
+		return count, err
+	}
+
+	lastPrune := func() (int, string, error) {
+		var pruned int
+		var createdAt string
+		err := ms.db.QueryRowContext(ctx,
+			`SELECT "candidates_checked", "created_at" FROM "maintenance_runs"
+			WHERE "command" = 'prune' ORDER BY "created_at" DESC, "rowid" DESC LIMIT 1`,
+		).Scan(&pruned, &createdAt)
+		if err == sql.ErrNoRows {
+			return 0, "", nil
+		}
+		return pruned, createdAt, err
+	}
+
 	stableTotal, err := countType("stable")
 	if err != nil {
 		return nil, err
@@ -273,6 +326,18 @@ func (ms *MemoryStore) briefingHealth(ctx context.Context) (*BriefingHealth, err
 	if err != nil {
 		return nil, err
 	}
+	dueSoonCount, err := dueSoon()
+	if err != nil {
+		return nil, err
+	}
+	cold, err := countCold()
+	if err != nil {
+		return nil, err
+	}
+	lastPruned, lastPrunedAt, err := lastPrune()
+	if err != nil {
+		return nil, err
+	}
 
 	return &BriefingHealth{
 		StableTotal:   stableTotal,
@@ -280,6 +345,10 @@ func (ms *MemoryStore) briefingHealth(ctx context.Context) (*BriefingHealth, err
 		VolatileTotal: volatileTotal,
 		LogTotal:      logTotal,
 		ExpiredCount:  expired,
+		DueSoon:       dueSoonCount,
+		Cold:          cold,
+		LastPrune:     lastPruned,
+		LastPruneAt:   lastPrunedAt,
 	}, nil
 }
 

@@ -626,7 +626,26 @@ func (ms *MemoryStore) PruneExpired(ctx context.Context) (int, error) {
 		)
 	}
 
-	return int(n), nil
+	return int(n), ms.recordPruneRun(ctx, int(n))
+}
+
+// recordPruneRun persists one maintenance_runs row for a prune pass so the
+// dashboard can report what TTL pruning actually deleted (candidates_checked
+// = memories pruned). Recording is best-effort: a stats failure never turns
+// a successful deletion into an error.
+func (ms *MemoryStore) recordPruneRun(ctx context.Context, pruned int) error {
+	outcome := MaintenanceOutcomeSuccess
+	if pruned == 0 {
+		outcome = MaintenanceOutcomeSkippedEmpty
+	}
+	if err := ms.RecordMaintenanceRun(ctx, RecordParams{
+		Command: MaintenanceCommandPrune,
+		Outcome: outcome,
+		Counts:  MaintenanceRunCounts{CandidatesChecked: pruned},
+	}); err != nil {
+		return fmtErr("prune_expired: record run: %w", err)
+	}
+	return nil
 }
 
 // Delete removes a memory by ID and cascades to its relations.

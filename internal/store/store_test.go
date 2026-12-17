@@ -2689,3 +2689,93 @@ func TestMemoryStore_UpdateMetadata(t *testing.T) {
 	}
 }
 
+// PruneExpired records a maintenance_runs row so pruning is observable. The
+// dashboard reports its counts; an unrecorded prune would be invisible.
+func TestMemoryStore_PruneExpired_RecordsRun(t *testing.T) {
+	ms := newTestStore(t)
+	ctx := context.Background()
+
+	// First prune with nothing expired: recorded as skipped-empty.
+	pruned, err := ms.PruneExpired(ctx)
+	if err != nil {
+		t.Fatalf("PruneExpired: %v", err)
+	}
+	if pruned != 0 {
+		t.Fatalf("expected 0 pruned, got %d", pruned)
+	}
+	runs, err := ms.ListMaintenanceRuns(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListMaintenanceRuns: %v", err)
+	}
+	pruneRuns := 0
+	for _, r := range runs {
+		if r.Command == MaintenanceCommandPrune {
+			pruneRuns++
+			if r.Outcome != MaintenanceOutcomeSkippedEmpty || r.Counts.CandidatesChecked != 0 {
+				t.Errorf("empty prune should record skipped-empty/0, got %s/%d", r.Outcome, r.Counts.CandidatesChecked)
+			}
+		}
+	}
+	if pruneRuns != 1 {
+		t.Fatalf("expected 1 prune run recorded, got %d", pruneRuns)
+	}
+
+	// Expire one memory; the next prune is recorded as success/1.
+	id, _ := ms.Add(ctx, AddParams{Type: "volatile", Content: "about to go"})
+	past := time.Now().UTC().AddDate(0, 0, -1).Format(time.RFC3339)
+	if _, err := ms.Update(ctx, UpdateParams{ID: id, ValidUntil: &past}); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	pruned, err = ms.PruneExpired(ctx)
+	if err != nil {
+		t.Fatalf("PruneExpired: %v", err)
+	}
+	if pruned != 1 {
+		t.Fatalf("expected 1 pruned, got %d", pruned)
+	}
+	runs, err = ms.ListMaintenanceRuns(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListMaintenanceRuns: %v", err)
+	}
+	for _, r := range runs {
+		if r.Command == MaintenanceCommandPrune && r.Outcome == MaintenanceOutcomeSuccess {
+			if r.Counts.CandidatesChecked != 1 {
+				t.Errorf("expected success prune to record 1 deleted, got %d", r.Counts.CandidatesChecked)
+			}
+			return
+		}
+	}
+	t.Errorf("expected a success prune run recorded, got %+v", runs)
+}
+
+// The briefing health section replaces the dead live-expired counter with
+// last prune, due-soon and cold counts.
+func TestBriefing_HealthReportsPruneStats(t *testing.T) {
+	ms := newTestStore(t)
+	ctx := context.Background()
+
+	// A never-touched stable memory (cold): unpinned so it stays in scope.
+	_, _ = ms.Add(ctx, AddParams{Type: "stable", Content: "cold memory", Metadata: map[string]any{}})
+
+	b, err := ms.GenerateBriefing(ctx, DefaultBriefingConfig())
+	if err != nil {
+		t.Fatalf("GenerateBriefing: %v", err)
+	}
+	output := b.Format()
+	if !strings.Contains(output, "last prune:") {
+		t.Errorf("expected 'last prune:' line in health, got:\n%s", output)
+	}
+	if !strings.Contains(output, "due within 7d:") {
+		t.Errorf("expected 'due within 7d:' line in health, got:\n%s", output)
+	}
+	if !strings.Contains(output, "cold (never touched): 1") {
+		t.Errorf("expected cold count 1 in health, got:\n%s", output)
+	}
+	if strings.Contains(output, "- expired:") {
+		t.Errorf("the misleading live expired counter should be gone, got:\n%s", output)
+	}
+	if h := b.StoreHealth; h.ExpiredCount != 0 {
+		t.Errorf("expired transiently should stay 0 after prune-on-record, got %d", h.ExpiredCount)
+	}
+}
+
